@@ -1,0 +1,137 @@
+//! Both methods on many kinds of matrices, for every type of number.
+
+use super::*;
+use crate::testing::*;
+use num_complex::{Complex32, Complex64};
+use tn_core::Tensor;
+use tn_core::random::RandomScalar;
+use tn_core::scalar::RealScalar;
+
+struct Tensors<T: LinalgScalar> {
+    u: Tensor<T>,
+    s: Vec<f64>,
+    vh: Tensor<T>,
+}
+
+fn check_factors<T: LinalgScalar>(name: &str, a: &Tensor<T>, factors: Factors<T>) -> Tensors<T> {
+    let (m, n) = (a.shape()[0], a.shape()[1]);
+    let r = m.min(n);
+    let u = Tensor::from_vec(factors.u, &[m, r]).unwrap();
+    let vh = Tensor::from_vec(factors.vh, &[r, n]).unwrap();
+    let s: Vec<f64> = factors.s.iter().map(|x| x.to_f64()).collect();
+    assert!(s.len() == r && s.windows(2).all(|w| w[0] >= w[1]) && s.iter().all(|&x| x >= 0.0), "{name}: order");
+    let (rest, u_error, v_error) = (error(a, &product(&u, &s, &vh)), deviation(&adjoint(&u)), deviation(&vh));
+    let limit = bound::<T>(m, n);
+    assert!(
+        rest <= limit && u_error <= limit && v_error <= limit,
+        "{} {name}, {m} by {n}: error {rest:e}, U {u_error:e}, V {v_error:e}, but the bound is {limit:e}",
+        T::NAME
+    );
+    Tensors { u, s, vh }
+}
+
+fn check<T: LinalgScalar>(name: &str, a: &Tensor<T>) -> Vec<f64> {
+    let (m, n) = (a.shape()[0], a.shape()[1]);
+    let numbers = a.contiguous_slice().unwrap();
+    let fast = check_factors(name, a, decompose(m, n, numbers).unwrap());
+    let plain = check_factors(&format!("{name}, plain"), a, plain::decompose(m, n, numbers).unwrap());
+    for i in 0..fast.s.len() {
+        let gap = (fast.s[i] - plain.s[i]).abs();
+        assert!(gap <= bound::<T>(m, n) * fast.s[0], "{} {name}, {m} by {n}: value {i}, {gap:e}", T::NAME);
+    }
+    fast.s
+}
+
+fn check_shapes<T: LinalgScalar + RandomScalar>() {
+    for (m, n) in SHAPES {
+        for (name, a) in special::<T>(m, n) {
+            check(name, &a);
+        }
+        for (name, values) in known_values(m.min(n), T::Part::epsilon() > 1e-10) {
+            let found = check(name, &with_values::<T>(m, n, &values, 5));
+            let mut sorted = values.clone();
+            sorted.sort_by(|x, y| y.total_cmp(x));
+            for i in 0..found.len() {
+                let gap = (found[i] - sorted[i]).abs();
+                assert!(gap <= bound::<T>(m, n) * sorted[0] * 2.0, "{} {name}: value {i}", T::NAME);
+            }
+        }
+    }
+}
+
+#[test]
+fn single_matrices() {
+    check_shapes::<f32>();
+}
+
+#[test]
+fn double_matrices() {
+    check_shapes::<f64>();
+}
+
+#[test]
+fn single_complex_matrices() {
+    check_shapes::<Complex32>();
+}
+
+#[test]
+fn double_complex_matrices() {
+    check_shapes::<Complex64>();
+}
+
+/// Bidiagonal matrices reach `divide` as they are. These have every kind of deflation.
+fn check_bidiagonal<T: LinalgScalar + RandomScalar>() {
+    for n in [17usize, 29, 60, 130, 300] {
+        let numbers = list(&Tensor::<f64>::rand_normal(&[2 * n], 13));
+        let small = T::Part::epsilon() * 4.0;
+        let kinds: [(&str, Vec<f64>, Vec<f64>); 6] = [
+            ("equal", vec![1.0; n], vec![1.0; n]),
+            ("zero diagonal", vec![0.0; n], vec![1.0; n]),
+            ("zeros on the diagonal", (0..n).map(|i| if i % 5 == 2 { 0.0 } else { numbers[i] }).collect(), vec![1.0; n]),
+            ("diagonal", numbers[..n].to_vec(), vec![0.0; n]),
+            ("weakly joined", vec![1.0; n], (0..n).map(|i| small * numbers[n + i]).collect()),
+            ("split", numbers[..n].to_vec(), (0..n).map(|i| if i % 7 == 0 { 0.0 } else { numbers[n + i] }).collect()),
+        ];
+        for (name, d, e) in &kinds {
+            let a = matrix::<T>(n, n, |i, j| {
+                number(if i == j { d[i] } else if i + 1 == j { e[i] } else { 0.0 }, 0.0)
+            });
+            check(name, &a);
+        }
+    }
+}
+
+#[test]
+fn bidiagonal_matrices() {
+    check_bidiagonal::<f64>();
+    check_bidiagonal::<f32>();
+}
+
+fn check_range<T: LinalgScalar + RandomScalar>(sizes: &[f64], smallest_exact: f64) {
+    for &size in sizes {
+        for (m, n) in [(1, 1), (6, 4), (70, 90)] {
+            let ones = with_values::<T>(m, n, &vec![1.0; m.min(n)], 3);
+            let a = ones.scale(number(size, 0.0));
+            let found = decompose(m, n, a.contiguous_slice().unwrap()).unwrap();
+            let u = Tensor::from_vec(found.u, &[m, m.min(n)]).unwrap();
+            assert!(deviation(&adjoint(&u)) <= bound::<T>(m, n));
+            for x in found.s {
+                let x = x.to_f64();
+                assert!(x.is_finite());
+                if size >= smallest_exact {
+                    assert!((x / size - 1.0).abs() <= 2.0 * bound::<T>(m, n), "{} {size:e}, {m} by {n}", T::NAME);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn numbers_near_the_ends_of_the_range() {
+    let sizes = [f64::MAX / 8.0, 1e200, 1e-200, 1e-300, 1e-310, 5e-324];
+    check_range::<f64>(&sizes, 1e-300);
+    check_range::<Complex64>(&sizes, 1e-300);
+    let sizes = [f32::MAX as f64 / 8.0, 1e30, 1e-30, 1e-36, 1e-40, 1e-45];
+    check_range::<f32>(&sizes, 1e-30);
+    check_range::<Complex32>(&sizes, 1e-30);
+}

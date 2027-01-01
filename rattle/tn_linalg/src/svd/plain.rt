@@ -1,0 +1,123 @@
+//! The method of Golub, Kahan and Reinsch: one reflector at a time, and then QR iteration on the whole matrix.
+//!
+//! The tests compare the fast method with this one. It shares only `iterate` and `reflect` with it.
+
+use super::iterate::{Rows, iterate};
+use super::{Factors, SvdError, Triplets};
+use crate::numbers::{Number, Numbers};
+use crate::reflect::reflect;
+use crate::scalar::{LinalgReal, LinalgScalar};
+
+/// A reflector's first row, its vector from there on, and its factor.
+struct Reflector<R> {
+    first: usize,
+    vector: Vec<Number<R>>,
+    tau: Number<R>,
+}
+
+/// The thin SVD of `a`, which has `m` rows of `n` numbers.
+pub fn decompose<T: LinalgScalar>(m: usize, n: usize, a: &[T]) -> Result<Factors<T>, SvdError> {
+    super::run(m, n, a, plain::<T::Part>)
+}
+
+/// Makes the reflector for `x`, and gives the number that it leaves.
+fn new_reflector<R: LinalgReal>(first: usize, x: &[Number<R>], is_complex: bool) -> (R, Reflector<R>) {
+    let mut numbers = Numbers::zeros(x.len(), is_complex);
+    for i in 0..x.len() {
+        numbers.view_mut().set(i, x[i]);
+    }
+    let (value, tau) = reflect(&mut numbers.view_mut());
+    let vector = (0..x.len()).map(|i| numbers.view().get(i)).collect();
+    (value, Reflector { first, vector, tau })
+}
+
+/// Subtracts `tau (vᴴ x) v` from `x`, which starts at the reflector's first row.
+fn apply<R: LinalgReal>(v: &[Number<R>], tau: Number<R>, x: &mut [Number<R>]) {
+    let mut sum = Number::real(R::zero());
+    for i in 0..v.len() {
+        sum = sum + v[i].conj() * x[i];
+    }
+    for i in 0..v.len() {
+        x[i] = x[i] - tau * sum * v[i];
+    }
+}
+
+fn plain<R: LinalgReal>(rows: usize, columns: usize, b: Numbers<R>) -> Result<Triplets<R>, SvdError> {
+    let n = columns;
+    let is_complex = b.is_complex();
+    let mut a: Vec<Number<R>> = (0..b.len()).map(|i| b.view().get(i)).collect();
+    let (mut d, mut e) = (vec![0.0; n], vec![0.0; n - 1]);
+    let (mut left_reflectors, mut right_reflectors) = (Vec::new(), Vec::new());
+    for k in 0..n {
+        let (value, u) = new_reflector(k, &a[k * rows + k..(k + 1) * rows], is_complex);
+        d[k] = value.to_f64();
+        for j in k + 1..n {
+            apply(&u.vector, u.tau.conj(), &mut a[j * rows + k..(j + 1) * rows]);
+        }
+        left_reflectors.push(u);
+
+        if k + 1 < n {
+            let row: Vec<Number<R>> = (k + 1..n).map(|j| a[j * rows + k].conj()).collect();
+            let (value, v) = new_reflector(k + 1, &row, is_complex);
+            e[k] = value.to_f64();
+            for i in k + 1..rows {
+                let mut row: Vec<Number<R>> = (k + 1..n).map(|j| a[j * rows + i].conj()).collect();
+                apply(&v.vector, v.tau.conj(), &mut row);
+                for j in k + 1..n {
+                    a[j * rows + i] = row[j - k - 1].conj();
+                }
+            }
+            right_reflectors.push(v);
+        }
+    }
+
+    let mut left = identity(n);
+    let mut right = identity(n);
+    iterate(
+        &mut d,
+        &mut e,
+        &mut Rows::<R> { numbers: &mut left, stride: n, first: 0, from: 0, to: n },
+        &mut Rows::<R> { numbers: &mut right, stride: n, first: 0, from: 0, to: n },
+    )?;
+
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&i, &j| d[j].total_cmp(&d[i]));
+    Ok(Triplets {
+        left: products(&order, &left, rows, &left_reflectors, is_complex),
+        right: products(&order, &right, n, &right_reflectors, is_complex),
+        values: order.iter().map(|&i| d[i]).collect(),
+    })
+}
+
+fn identity<R: LinalgReal>(n: usize) -> Vec<R> {
+    let mut rows = vec![R::zero(); n * n];
+    for i in 0..n {
+        rows[i * n + i] = R::one();
+    }
+    rows
+}
+
+/// Multiplies the rows of a square matrix, in this order and with zeros up to `length`, by the reflectors.
+fn products<R: LinalgReal>(
+    order: &[usize],
+    small: &[R],
+    length: usize,
+    reflectors: &[Reflector<R>],
+    is_complex: bool,
+) -> Numbers<R> {
+    let n = order.len();
+    let mut all = Numbers::zeros(n * length, is_complex);
+    for (i, &from) in order.iter().enumerate() {
+        let mut x = vec![Number::real(R::zero()); length];
+        for j in 0..n {
+            x[j] = Number::real(small[from * n + j]);
+        }
+        for reflector in reflectors.iter().rev() {
+            apply(&reflector.vector, reflector.tau, &mut x[reflector.first..]);
+        }
+        for j in 0..length {
+            all.view_mut().set(i * length + j, x[j]);
+        }
+    }
+    all
+}

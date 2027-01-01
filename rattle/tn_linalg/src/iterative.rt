@@ -1,0 +1,340 @@
+//! Krylov solvers over an abstract vector space: Lanczos for the lowest eigenvalue and for the exponential, both with
+//! full reorthogonalization, Arnoldi for the dominant eigenvalue, and restarted GMRES.
+//!
+//! Each step does the same operations in the same order as the Rust crate, so the products with the operator are the
+//! same in number too, up to rounding in the small dense problems.
+
+use crate::facade::{eig, eigh, qr};
+use crate::scalar::{ComplexScalar, LinalgReal, LinalgScalar};
+use tn_core::scalar::{RealScalar, Scalar};
+use tn_core::{Tensor, TnError};
+
+/// What the solvers do with vectors.
+pub trait KrylovVector<T: Scalar>: Clone {
+    /// The inner product, which conjugates `self`.
+    fn dot(&self, other: &Self) -> T;
+    fn norm(&self) -> f64;
+    fn scale(&self, s: T) -> Self;
+    /// `self + alpha · other`
+    fn axpy(&self, alpha: T, other: &Self) -> Self;
+}
+
+/// A tensor of any rank, as the list of its elements.
+impl<T: LinalgScalar> KrylovVector<T> for Tensor<T> {
+    fn dot(&self, other: &Self) -> T {
+        let mut sum = T::zero();
+        if let (Some(a), Some(b)) = (self.contiguous_slice(), other.contiguous_slice()) {
+            for (&x, &y) in a.iter().zip(b.iter()) {
+                sum += x.conj() * y;
+            }
+        } else {
+            for (x, y) in self.iter_logical().zip(other.iter_logical()) {
+                sum += x.conj() * y;
+            }
+        }
+        sum
+    }
+
+    fn norm(&self) -> f64 {
+        let Some(a) = self.contiguous_slice() else {
+            return T::part_of(Tensor::norm(self)).to_f64();
+        };
+        let mut sum = <<T as Scalar>::Real as Scalar>::zero();
+        for &x in a {
+            sum += x.abs_sq();
+        }
+        T::part_of(Scalar::sqrt(sum)).to_f64()
+    }
+
+    fn scale(&self, s: T) -> Self {
+        let Some(a) = self.contiguous_slice() else {
+            return Tensor::scale(self, s);
+        };
+        let scaled = a.iter().map(|&x| x * s).collect();
+        Tensor::from_vec(scaled, self.shape()).expect("the length is the same")
+    }
+
+    fn axpy(&self, alpha: T, other: &Self) -> Self {
+        let (Some(a), Some(b)) = (self.contiguous_slice(), other.contiguous_slice()) else {
+            return self.zip_map(other, |x, y| x + alpha * y).expect("Krylov vectors share one space");
+        };
+        assert!(self.shape() == other.shape(), "Krylov vectors share one space");
+        let sum = a.iter().zip(b.iter()).map(|(&x, &y)| x + alpha * y).collect();
+        Tensor::from_vec(sum, self.shape()).expect("the length is the same")
+    }
+}
+
+/// A linear operator on such vectors.
+pub trait LinearOp<T: LinalgScalar> {
+    type V: KrylovVector<T>;
+    fn matvec(&self, v: &Self::V) -> Self::V;
+}
+
+pub struct GroundResult<V> {
+    /// The lowest eigenvalue of an operator that is assumed to be Hermitian.
+    pub eigenvalue: f64,
+    /// Its eigenvector, of norm 1.
+    pub eigenvector: V,
+}
+
+/// The scalar for a real number.
+fn scalar<T: LinalgScalar>(x: f64) -> T {
+    T::from_parts(<T::Part as RealScalar>::from_f64(x), <T::Part as Scalar>::zero())
+}
+
+/// The eigenvalues, ascending, and the eigenvectors of a symmetric tridiagonal matrix. `betas` may be longer than needed.
+fn tridiagonal_eigh(alphas: &[f64], betas: &[f64]) -> Result<(Vec<f64>, Tensor<f64>), TnError> {
+    let k = alphas.len();
+    let mut t = vec![0.0; k * k];
+    for i in 0..k {
+        t[i * k + i] = alphas[i];
+        if i + 1 < k {
+            t[i * k + i + 1] = betas[i];
+            t[(i + 1) * k + i] = betas[i];
+        }
+    }
+    let found = eigh(&Tensor::from_vec(t, &[k, k])?)?;
+    Ok((found.values.iter_logical().collect(), found.vectors))
+}
+
+/// What Lanczos builds: an orthonormal basis, and the diagonal of the operator's tridiagonal matrix in it and the numbers
+/// beside that. The basis may have one vector more than the matrix has columns.
+struct Factors<V> {
+    basis: Vec<V>,
+    alphas: Vec<f64>,
+    betas: Vec<f64>,
+}
+
+/// Goes on until `max_iter` products, or until the space is exhausted, or until `stop` is true for the matrix so far.
+fn factorize<T: LinalgScalar, O: LinearOp<T>>(
+    op: &O,
+    v0: &O::V,
+    max_iter: usize,
+    mut stop: impl FnMut(&[f64], &[f64]) -> Result<bool, TnError>,
+) -> Result<Factors<O::V>, TnError> {
+    let size = v0.norm();
+    if size == 0.0 {
+        return Err(TnError::Backend("Lanczos: zero start vector".to_string()));
+    }
+    let mut found = Factors { basis: vec![v0.scale(scalar(1.0 / size))], alphas: Vec::new(), betas: Vec::new() };
+    for j in 0..max_iter {
+        let mut w = op.matvec(&found.basis[j]);
+        found.alphas.push(found.basis[j].dot(&w).into_parts().0.to_f64());
+        for _ in 0..2 {
+            for u in &found.basis {
+                w = w.axpy(-u.dot(&w), u);
+            }
+        }
+        let beta = w.norm();
+        if beta < 1e-14 || stop(&found.alphas, &found.betas)? {
+            break;
+        }
+        found.betas.push(beta);
+        found.basis.push(w.scale(scalar(1.0 / beta)));
+    }
+    Ok(found)
+}
+
+/// The lowest eigenvalue of a Hermitian operator, and its eigenvector. It stops once the value changes by less than `tol`
+/// and the residual's estimate is small, or after `max_iter` products.
+pub fn lanczos_ground<T: LinalgScalar, O: LinearOp<T>>(
+    op: &O,
+    v0: &O::V,
+    max_iter: usize,
+    tol: f64,
+) -> Result<GroundResult<O::V>, TnError> {
+    let mut last = f64::INFINITY;
+    let Factors { basis, alphas, betas } = factorize(op, v0, max_iter, |alphas, betas| {
+        let k = alphas.len();
+        if k < 2 || k != betas.len() + 1 {
+            return Ok(false);
+        }
+        let (values, vectors) = tridiagonal_eigh(alphas, betas)?;
+        let residual = betas[k - 2].abs() * vectors.get(&[k - 1, 0]).expect("in range").abs();
+        let is_stable = (values[0] - last).abs() < tol;
+        last = values[0];
+        Ok(is_stable && residual < tol.max(1e-13) * (1.0 + values[0].abs()))
+    })?;
+    if alphas.is_empty() {
+        return Err(TnError::Backend("Lanczos: no iterations".to_string()));
+    }
+    let (values, vectors) = tridiagonal_eigh(&alphas, &betas)?;
+    let weight = |i: usize| scalar::<T>(vectors.get(&[i, 0]).expect("in range"));
+    let mut vector = basis[0].scale(weight(0));
+    for i in 1..alphas.len() {
+        vector = vector.axpy(weight(i), &basis[i]);
+    }
+    let size = vector.norm();
+    Ok(GroundResult { eigenvalue: values[0], eigenvector: vector.scale(scalar(1.0 / size)) })
+}
+
+/// `exp(tau · A) v0` for a Hermitian operator `A`. `tau` is real for evolution in imaginary time, and `-i dt` in real time.
+///
+/// As in the Rust crate, `_tol` isn't used.
+pub fn lanczos_expm<T: LinalgScalar, O: LinearOp<T>>(
+    op: &O,
+    v0: &O::V,
+    tau: T,
+    max_iter: usize,
+    _tol: f64,
+) -> Result<O::V, TnError> {
+    let size = v0.norm();
+    if size == 0.0 {
+        return Ok(v0.clone());
+    }
+    let Factors { basis, alphas, betas } = factorize(op, v0, max_iter, |_, _| Ok(false))?;
+    let (values, vectors) = tridiagonal_eigh(&alphas, &betas)?;
+    let number = |i: usize, j: usize| scalar::<T>(vectors.get(&[i, j]).expect("in range"));
+    let mut out = basis[0].scale(T::zero());
+    for i in 0..alphas.len() {
+        let mut weight = T::zero();
+        for j in 0..values.len() {
+            weight += number(i, j) * Scalar::exp(tau * scalar(values[j])) * number(0, j);
+        }
+        out = out.axpy(weight * scalar(size), &basis[i]);
+    }
+    Ok(out)
+}
+
+pub struct EigResultIter<T, V> {
+    pub eigenvalue: T,
+    /// Of norm 1.
+    pub eigenvector: V,
+}
+
+/// The eigenvalue of largest size of a general operator, and its eigenvector, by Arnoldi's method.
+///
+/// It takes `max_iter` products, or fewer if the space is exhausted. As in the Rust crate, `_tol` isn't used.
+pub fn arnoldi_dominant<T: ComplexScalar, O: LinearOp<T>>(
+    op: &O,
+    v0: &O::V,
+    max_iter: usize,
+    _tol: f64,
+) -> Result<EigResultIter<T, O::V>, TnError> {
+    let size = v0.norm();
+    if size == 0.0 {
+        return Err(TnError::Backend("Arnoldi: zero start vector".to_string()));
+    }
+    let (basis, columns) = arnoldi(op, vec![v0.scale(scalar(1.0 / size))], max_iter, 1e-13);
+    let k = columns.len();
+    if k == 0 {
+        return Err(TnError::Backend("Arnoldi: no iterations".to_string()));
+    }
+    let mut h = vec![T::zero(); k * k];
+    for j in 0..k {
+        for i in 0..columns[j].len().min(k) {
+            h[i * k + j] = columns[j][i];
+        }
+    }
+    let found = eig(&Tensor::from_vec(h, &[k, k])?)?;
+    let value = |i: usize| found.values.get(&[i]).expect("in range");
+    let mut best = 0;
+    for i in 1..k {
+        if value(i).abs() > value(best).abs() {
+            best = i;
+        }
+    }
+    let weight = |i: usize| found.vectors.get(&[i, best]).expect("in range");
+    let mut vector = basis[0].scale(weight(0));
+    for i in 1..k {
+        vector = vector.axpy(weight(i), &basis[i]);
+    }
+    let size = vector.norm();
+    Ok(EigResultIter { eigenvalue: value(best), eigenvector: vector.scale(scalar(1.0 / size)) })
+}
+
+/// Solves `A x = b` by GMRES, which starts again after every `restart` products. It gives the first `x` whose residual,
+/// relative to `b`, is zero or below `tol`, or an error after `max_restarts`.
+pub fn gmres<T: LinalgScalar, O: LinearOp<T>>(
+    op: &O,
+    b: &O::V,
+    x0: Option<&O::V>,
+    restart: usize,
+    max_restarts: usize,
+    tol: f64,
+) -> Result<O::V, TnError> {
+    let b_size = b.norm().max(1e-300);
+    let mut x = match x0 {
+        Some(v) => v.clone(),
+        None => b.scale(T::zero()),
+    };
+    for _ in 0..max_restarts {
+        let residual = b.axpy(-T::one(), &op.matvec(&x));
+        let size = residual.norm();
+        if size == 0.0 || size / b_size < tol {
+            return Ok(x);
+        }
+        let (basis, columns) = arnoldi(op, vec![residual.scale(scalar(1.0 / size))], restart, 1e-14);
+        for (j, weight) in least_squares(&columns, size)?.into_iter().enumerate() {
+            x = x.axpy(weight, &basis[j]);
+        }
+    }
+    let residual = b.axpy(-T::one(), &op.matvec(&x)).norm() / b_size;
+    if residual < tol {
+        Ok(x)
+    } else {
+        Err(TnError::Backend(format!("GMRES did not converge: relative residual {residual:.3e}")))
+    }
+}
+
+/// Extends the basis by up to `steps` products, or until the rest is below `negligible`, or within the rounding errors of
+/// the product that it is left from. Column `j` of the result has the product of the operator and vector `j` in the basis,
+/// with its `j + 2` numbers.
+///
+/// The rounding errors matter in single precision, where the rest is never below `negligible`. A next vector would consist
+/// of them, and not be orthogonal to the others.
+fn arnoldi<T: LinalgScalar, O: LinearOp<T>>(
+    op: &O,
+    mut basis: Vec<O::V>,
+    steps: usize,
+    negligible: f64,
+) -> (Vec<O::V>, Vec<Vec<T>>) {
+    let mut columns = Vec::new();
+    let rounding = 10.0 * <T::Part as LinalgReal>::epsilon();
+    for j in 0..steps {
+        let mut w = op.matvec(&basis[j]);
+        let least = negligible.max(rounding * w.norm());
+        let mut column = Vec::with_capacity(j + 2);
+        for u in &basis {
+            let c = u.dot(&w);
+            w = w.axpy(-c, u);
+            column.push(c);
+        }
+        let size = w.norm();
+        column.push(scalar(size));
+        columns.push(column);
+        if size < least {
+            break;
+        }
+        basis.push(w.scale(scalar(1.0 / size)));
+    }
+    (basis, columns)
+}
+
+/// The `y` for which `H y` is closest to `(size, 0, .., 0)`, for the matrix H with these columns.
+fn least_squares<T: LinalgScalar>(columns: &[Vec<T>], size: f64) -> Result<Vec<T>, TnError> {
+    let k = columns.len();
+    let mut h = vec![T::zero(); (k + 1) * k];
+    for j in 0..k {
+        for i in 0..columns[j].len() {
+            h[i * k + j] = columns[j][i];
+        }
+    }
+    let found = qr(&Tensor::from_vec(h, &[k + 1, k])?)?;
+    let r = |i: usize, j: usize| found.r.get(&[i, j]).expect("in range");
+    let mut y = vec![T::zero(); k];
+    for i in (0..k).rev() {
+        let mut rest = found.q.get(&[0, i]).expect("in range").conj() * scalar(size);
+        for j in i + 1..k {
+            rest -= r(i, j) * y[j];
+        }
+        // Once the space is exhausted, a column can depend on the others exactly. It adds nothing to the solution.
+        if r(i, i) != T::zero() {
+            y[i] = rest * (T::one() / r(i, i));
+        }
+    }
+    Ok(y)
+}
+
+#[cfg(test)]
+mod tests;

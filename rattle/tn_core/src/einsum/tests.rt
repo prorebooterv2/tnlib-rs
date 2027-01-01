@@ -1,0 +1,255 @@
+use super::*;
+use crate::contract::matmul;
+
+/// The sum by its definition: each output index, over every value of the other labels.
+fn naive_einsum(subscripts: &str, ops: &[&Tensor<f64>]) -> Tensor<f64> {
+    let shapes: Vec<&[usize]> = ops.iter().map(|t| t.shape()).collect();
+    let (inputs, output) = parse_terms(subscripts, &shapes).unwrap();
+    let mut dims = vec![0usize; 256];
+    for i in 0..ops.len() {
+        for j in 0..inputs[i].len() {
+            dims[inputs[i][j] as usize] = ops[i].shape()[j];
+        }
+    }
+    let mut summed: Vec<u8> = Vec::new();
+    for l in 0..=255u8 {
+        if dims[l as usize] > 0 && !output.contains(&l) {
+            summed.push(l);
+        }
+    }
+    let out_shape: Vec<usize> = output.iter().map(|&l| dims[l as usize]).collect();
+    let mut out = Tensor::<f64>::zeros(&out_shape);
+    let n_out: usize = out_shape.iter().product();
+    let n_sum: usize = summed.iter().map(|&l| dims[l as usize]).product();
+    let mut assign = vec![0usize; 256];
+    for fo in 0..n_out {
+        set_indices(fo, &output, &dims, &mut assign);
+        let mut acc = 0.0;
+        for fs in 0..n_sum {
+            set_indices(fs, &summed, &dims, &mut assign);
+            let mut term = 1.0;
+            for i in 0..ops.len() {
+                let idx: Vec<usize> = inputs[i].iter().map(|&l| assign[l as usize]).collect();
+                term *= ops[i].get(&idx).unwrap();
+            }
+            acc += term;
+        }
+        let oidx: Vec<usize> = output.iter().map(|&l| assign[l as usize]).collect();
+        out.set(&oidx, acc).unwrap();
+    }
+    out
+}
+
+fn set_indices(flat: usize, labels: &[u8], dims: &[usize], assign: &mut [usize]) {
+    let mut rest = flat;
+    for &l in labels.iter().rev() {
+        assign[l as usize] = rest % dims[l as usize];
+        rest /= dims[l as usize];
+    }
+}
+
+fn close(a: &Tensor<f64>, b: &Tensor<f64>) -> bool {
+    a.shape() == b.shape() && (a - b).norm() < 1e-10 * (1.0 + b.norm())
+}
+
+fn agrees(subscripts: &str, ops: &[&Tensor<f64>]) -> bool {
+    close(&einsum(subscripts, ops).unwrap(), &naive_einsum(subscripts, ops))
+}
+
+#[test]
+fn einsum_matmul_equivalence() {
+    let a = Tensor::<f64>::rand_normal(&[3, 4], 1);
+    let b = Tensor::<f64>::rand_normal(&[4, 5], 2);
+    let e = einsum("ij,jk->ik", &[&a, &b]).unwrap();
+    assert!(close(&e, &matmul(&a, &b).unwrap()));
+}
+
+#[test]
+fn einsum_batch_matmul() {
+    let a = Tensor::<f64>::rand_normal(&[3, 2, 4], 3);
+    let b = Tensor::<f64>::rand_normal(&[3, 4, 5], 4);
+    assert!(agrees("bij,bjk->bik", &[&a, &b]));
+}
+
+#[test]
+fn einsum_outer_sum_permuted_chain_hyper() {
+    let x = Tensor::<f64>::rand_normal(&[3], 5);
+    let y = Tensor::<f64>::rand_normal(&[4], 6);
+    assert!(agrees("i,j->ij", &[&x, &y]));
+    let a = Tensor::<f64>::rand_normal(&[2, 3], 7);
+    assert!(agrees("ij->i", &[&a]));
+    let b = Tensor::<f64>::rand_normal(&[3, 4], 8);
+    let c = Tensor::<f64>::rand_normal(&[4, 2], 9);
+    assert!(agrees("ij,jk,kl->il", &[&a, &b, &c]));
+    assert!(agrees("ij,jk->ki", &[&a, &b]));
+    let p = Tensor::<f64>::rand_normal(&[2, 3], 10);
+    let q = Tensor::<f64>::rand_normal(&[2, 4], 11);
+    let r = Tensor::<f64>::rand_normal(&[2, 5], 12);
+    assert!(agrees("ij,ik,il->jkl", &[&p, &q, &r]));
+}
+
+#[test]
+fn einsum_implicit_output() {
+    let a = Tensor::<f64>::rand_normal(&[2, 3], 13);
+    let b = Tensor::<f64>::rand_normal(&[3, 4], 14);
+    assert!(close(&einsum("ab,bc", &[&a, &b]).unwrap(), &einsum("ab,bc->ac", &[&a, &b]).unwrap()));
+}
+
+#[test]
+fn einsum_errors() {
+    let a = Tensor::<f64>::rand_normal(&[2, 3], 15);
+    let b = Tensor::<f64>::rand_normal(&[4, 5], 16);
+    assert!(einsum("ij,jk->ik", &[&a, &b]).is_err());
+    assert!(einsum("ii->i", &[&a]).is_err());
+    assert!(einsum("ij->ik", &[&a]).is_err());
+    assert!(einsum("ij,jk->ik", &[&a]).is_err());
+    assert!(einsum("ij", &[&b, &a]).is_err());
+}
+
+fn xorshift(state: &mut u64) -> usize {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    *state as usize
+}
+
+/// `rank` different numbers below `limit`.
+fn distinct(state: &mut u64, rank: usize, limit: usize) -> Vec<usize> {
+    let mut used: Vec<usize> = Vec::new();
+    while used.len() < rank {
+        let l = xorshift(state) % limit;
+        if !used.contains(&l) {
+            used.push(l);
+        }
+    }
+    used
+}
+
+fn name_of(labels: &[usize]) -> String {
+    labels.iter().map(|&l| (b'a' + l as u8) as char).collect()
+}
+
+/// The Rust test draws 48 of these seeds, and this takes all.
+#[test]
+fn einsum_matches_naive() {
+    let dims = [2usize, 3, 2, 3, 2];
+    for seed in 0..500u64 {
+        let mut state = seed.wrapping_mul(0x9E3779B97F4A7C15).wrapping_add(1);
+        let mut terms: Vec<String> = Vec::new();
+        let mut tensors: Vec<Tensor<f64>> = Vec::new();
+        for i in 0..3u64 {
+            let rank = xorshift(&mut state) % 3 + 1;
+            let labels = distinct(&mut state, rank, 5);
+            terms.push(name_of(&labels));
+            let shape: Vec<usize> = labels.iter().map(|&l| dims[l]).collect();
+            tensors.push(Tensor::<f64>::rand_normal(&shape, seed + i));
+        }
+        let refs: Vec<&Tensor<f64>> = tensors.iter().collect();
+        assert!(agrees(&terms.join(","), &refs), "seed {seed}");
+    }
+}
+
+#[test]
+fn dp_orders_matrix_chain_correctly() {
+    // ab·bc costs 400, and then ac·cd 400 more. Starting with bc·cd costs 20000.
+    let shapes: [&[usize]; 3] = [&[2, 100], &[100, 2], &[2, 100]];
+    let path = einsum_path("ab,bc,cd->ad", &shapes).unwrap();
+    assert_eq!(path[0], (0, 1));
+    let cost = path_cost("ab,bc,cd->ad", &shapes, &path).unwrap();
+    let cost_naive = path_cost("ab,bc,cd->ad", &shapes, &[(0, 1), (0, 1)]).unwrap();
+    assert!(cost <= cost_naive);
+}
+
+#[test]
+fn dp_beats_or_ties_left_to_right_on_random_nets() {
+    for seed in 0..20u64 {
+        let mut state = seed.wrapping_mul(0x2545F4914F6CDD1D).wrapping_add(11);
+        let n_ops = 4 + xorshift(&mut state) % 4;
+        let dims: Vec<usize> = (0..10).map(|_| 2 + xorshift(&mut state) % 7).collect();
+        let (terms, shapes) = random_net(&mut state, n_ops, &dims);
+        let subscripts = terms.join(",");
+        let refs: Vec<&[usize]> = shapes.iter().map(|s| s.as_slice()).collect();
+        let path = einsum_path(&subscripts, &refs).unwrap();
+        let ltr: Vec<(usize, usize)> = (0..n_ops - 1).map(|_| (0, 1)).collect();
+        let c_dp = path_cost(&subscripts, &refs, &path).unwrap();
+        let c_ltr = path_cost(&subscripts, &refs, &ltr).unwrap();
+        assert!(c_dp <= c_ltr, "seed {seed}: dp {c_dp} > ltr {c_ltr}");
+    }
+}
+
+fn random_net(state: &mut u64, n_ops: usize, dims: &[usize]) -> (Vec<String>, Vec<Vec<usize>>) {
+    let (mut terms, mut shapes) = (Vec::new(), Vec::new());
+    for _ in 0..n_ops {
+        let rank = 1 + xorshift(state) % 3;
+        let labels = distinct(state, rank, dims.len());
+        terms.push(name_of(&labels));
+        shapes.push(labels.iter().map(|&l| dims[l]).collect());
+    }
+    (terms, shapes)
+}
+
+#[test]
+fn cache_stores_signature_once() {
+    let a = Tensor::<f64>::rand_normal(&[2, 3], 71);
+    let b = Tensor::<f64>::rand_normal(&[3, 4], 72);
+    let c = Tensor::<f64>::rand_normal(&[4, 2], 73);
+    let shapes: [&[usize]; 3] = [&[2, 3], &[3, 4], &[4, 2]];
+    assert!(!einsum_cache_contains("xy,yz,zw->xw", &shapes));
+    einsum("xy,yz,zw->xw", &[&a, &b, &c]).unwrap();
+    assert!(einsum_cache_contains("xy,yz,zw->xw", &shapes));
+    let len_after = einsum_cache_len();
+    einsum("xy,yz,zw->xw", &[&a, &b, &c]).unwrap();
+    assert!(einsum_cache_contains("xy,yz,zw->xw", &shapes));
+    assert!(einsum_cache_len() >= len_after);
+}
+
+#[test]
+fn optimized_einsum_still_correct() {
+    let a = Tensor::<f64>::rand_normal(&[2, 9], 81);
+    let b = Tensor::<f64>::rand_normal(&[9, 2], 82);
+    let c = Tensor::<f64>::rand_normal(&[2, 9], 83);
+    let d = Tensor::<f64>::rand_normal(&[9, 3], 84);
+    let e = einsum("ab,bc,cd,de->ae", &[&a, &b, &c, &d]).unwrap();
+    let ab = matmul(&a, &b).unwrap();
+    let abc = matmul(&ab, &c).unwrap();
+    let m = matmul(&abc, &d).unwrap();
+    assert!((&e - &m).norm() < 1e-10);
+}
+
+// The rest isn't in the Rust crate.
+
+/// Above 14 operands, the path is a greedy one.
+#[test]
+fn einsum_works_on_a_long_chain() {
+    let labels = b"abcdefghijklmnopq";
+    let (mut terms, mut tensors): (Vec<String>, Vec<Tensor<f64>>) = (Vec::new(), Vec::new());
+    for i in 0..16 {
+        terms.push([labels[i] as char, labels[i + 1] as char].iter().collect());
+        tensors.push(Tensor::rand_normal(&[2 + i % 3, 2 + (i + 1) % 3], i as u64));
+    }
+    let refs: Vec<&Tensor<f64>> = tensors.iter().collect();
+    let mut chain = tensors[0].clone();
+    for t in &tensors[1..] {
+        chain = matmul(&chain, t).unwrap();
+    }
+    assert!(close(&einsum(&terms.join(","), &refs).unwrap(), &chain));
+}
+
+#[test]
+fn malformed_subscripts_are_errors() {
+    let a = Tensor::<f64>::zeros(&[2, 3]);
+    for bad in ["ij->i->j", "i->i", "ij->ii", "i.->i", "é->i", "ij->é", "ij,->i", ""] {
+        assert!(einsum(bad, &[&a]).is_err(), "{bad}");
+    }
+    assert!(einsum::<f64>("", &[]).is_err());
+}
+
+#[test]
+fn an_empty_batch_or_sum_works() {
+    let a = Tensor::<f64>::zeros(&[0, 2, 4]);
+    let b = Tensor::<f64>::zeros(&[0, 4, 5]);
+    assert_eq!(einsum("bij,bjk->bik", &[&a, &b]).unwrap().shape(), &[0, 2, 5]);
+    let a = Tensor::<f64>::zeros(&[3, 2, 0]);
+    let b = Tensor::<f64>::zeros(&[3, 0, 5]);
+    assert_eq!(einsum("bij,bjk->bik", &[&a, &b]).unwrap().sum(), 0.0);
+}

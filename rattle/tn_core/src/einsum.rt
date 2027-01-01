@@ -1,0 +1,463 @@
+//! Einsum: subscripts, contractions of pairs, and the order to contract in, which is the best one for up to 14
+//! operands and a greedy one above that.
+//!
+//! No ellipsis, and no label twice in one operand.
+
+use crate::contract::{GemmScalar, tensordot};
+use crate::error::TnError;
+use crate::tensor::{Tensor, count, new_length};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
+/// Operands or results of steps, with their labels.
+type Labeled<T> = (Tensor<T>, Vec<u8>);
+
+fn refuse<A>(why: String) -> Result<A, TnError> {
+    Err(TnError::Parse(why))
+}
+
+/// Reads `ab,bc->ac` against the operands' shapes, and gives each operand's labels and the output's.
+///
+/// With no `->`, the output has the labels that occur once, sorted.
+fn parse_terms(subscripts: &str, shapes: &[&[usize]]) -> Result<(Vec<Vec<u8>>, Vec<u8>), TnError> {
+    let text: String = subscripts.chars().filter(|c| !c.is_whitespace()).collect();
+    let sides: Vec<&str> = text.split("->").collect();
+    if sides.len() > 2 {
+        return refuse("more than one '->'".to_string());
+    }
+    let inputs: Vec<Vec<u8>> = sides[0].split(',').map(|t: &str| t.as_bytes().to_vec()).collect();
+    if inputs.len() != shapes.len() {
+        return refuse(format!("{} operand terms but {} tensors", inputs.len(), shapes.len()));
+    }
+
+    // For each label, how often it occurs and its dimension.
+    let mut known: Vec<Option<(usize, usize)>> = vec![None; 256];
+    for i in 0..inputs.len() {
+        count_labels(&inputs[i], shapes[i], &mut known)?;
+    }
+
+    let mut output = Vec::new();
+    if sides.len() == 2 {
+        for &l in sides[1].as_bytes() {
+            if known[l as usize].is_none() {
+                return refuse(format!("output label '{}' not in inputs", l as char));
+            }
+            if output.contains(&l) {
+                return refuse("repeated output label".to_string());
+            }
+            output.push(l);
+        }
+    } else {
+        for l in 0..=255u8 {
+            if let Some((1, _)) = known[l as usize] {
+                output.push(l);
+            }
+        }
+    }
+    Ok((inputs, output))
+}
+
+fn count_labels(labels: &[u8], shape: &[usize], known: &mut [Option<(usize, usize)>]) -> Result<(), TnError> {
+    if labels.len() != shape.len() {
+        return refuse(format!("term has {} labels but tensor has rank {}", labels.len(), shape.len()));
+    }
+    for i in 0..labels.len() {
+        let (l, d) = (labels[i], shape[i]);
+        if !l.is_ascii_alphanumeric() {
+            return refuse(format!("bad label '{}'", l as char));
+        }
+        if labels[..i].contains(&l) {
+            return refuse(format!("repeated label '{}' within one operand (traces unsupported)", l as char));
+        }
+        let times = match known[l as usize] {
+            Some((_, other)) if other != d => {
+                return refuse(format!("label '{}' bound to both {other} and {d}", l as char));
+            }
+            Some((times, _)) => times,
+            None => 0,
+        };
+        known[l as usize] = Some((times + 1, d));
+    }
+    Ok(())
+}
+
+/// Sums over some axes, by a contraction with ones.
+fn sum_axes<T: GemmScalar>(t: &Tensor<T>, axes: &[usize]) -> Result<Tensor<T>, TnError> {
+    if t.is_empty() {
+        // The sums are zero, and the ones could be too many for a buffer.
+        let kept: Vec<usize> = (0..t.ndim()).filter(|i| !axes.contains(i)).map(|i| t.shape()[i]).collect();
+        return Tensor::from_vec(vec![T::zero(); new_length::<T>(&kept)?], &kept);
+    }
+    let dims: Vec<usize> = axes.iter().map(|&a| t.shape()[a]).collect();
+    let all: Vec<usize> = (0..axes.len()).collect();
+    tensordot(t, &Tensor::ones(&dims), axes, &all)
+}
+
+fn position(labels: &[u8], l: u8) -> usize {
+    labels.iter().position(|&x| x == l).expect("label present")
+}
+
+/// Where the labels of each list are in `labels`, one list after the other.
+fn positions(labels: &[u8], lists: &[&[u8]]) -> Vec<usize> {
+    let mut found = Vec::new();
+    for list in lists {
+        for &l in *list {
+            found.push(position(labels, l));
+        }
+    }
+    found
+}
+
+/// Contracts two operands. `keep` has the labels that other operands or the output need.
+fn pair_contract<T: GemmScalar>(
+    a: &Tensor<T>,
+    la: &[u8],
+    b: &Tensor<T>,
+    lb: &[u8],
+    keep: &[u8],
+) -> Result<Labeled<T>, TnError> {
+    let batch: Vec<u8> = la.iter().copied().filter(|l| lb.contains(l) && keep.contains(l)).collect();
+    let contracted: Vec<u8> = la.iter().copied().filter(|l| lb.contains(l) && !keep.contains(l)).collect();
+    let free_a: Vec<u8> = la.iter().copied().filter(|l| !lb.contains(l)).collect();
+    let free_b: Vec<u8> = lb.iter().copied().filter(|l| !la.contains(l)).collect();
+    let mut labels = batch.clone();
+    labels.extend_from_slice(&free_a);
+    labels.extend_from_slice(&free_b);
+
+    if batch.is_empty() {
+        let (axes_a, axes_b) = (positions(la, &[&contracted]), positions(lb, &[&contracted]));
+        return Ok((tensordot(a, b, &axes_a, &axes_b)?, labels));
+    }
+
+    // One product of matrices for each index of the batch: [batch, m, k] by [batch, k, n].
+    let a = a.permute(&positions(la, &[&batch, &free_a, &contracted]))?.contiguous();
+    let b = b.permute(&positions(lb, &[&batch, &contracted, &free_b]))?.contiguous();
+    let (dims_a, dims_b) = (a.shape(), b.shape());
+    let rows_end = batch.len() + free_a.len();
+    let columns_start = batch.len() + contracted.len();
+    let size = count(&dims_a[..batch.len()]);
+    let m = count(&dims_a[batch.len()..rows_end]);
+    let k = count(&dims_a[rows_end..]);
+    let n = count(&dims_b[columns_start..]);
+    let a_all = a.contiguous_slice().expect("contiguous() is canonical");
+    let b_all = b.contiguous_slice().expect("contiguous() is canonical");
+
+    let mut shape = dims_a[..rows_end].to_vec();
+    shape.extend_from_slice(&dims_b[columns_start..]);
+    let mut out = vec![T::zero(); new_length::<T>(&[size, m, n])?];
+    // If one of the sizes stopped at `usize::MAX`, the result is empty.
+    if !out.is_empty() {
+        for i in 0..size {
+            let a_one = &a_all[i * m * k..(i + 1) * m * k];
+            let b_one = &b_all[i * k * n..(i + 1) * k * n];
+            T::gemm(m, k, n, a_one, b_one, &mut out[i * m * n..(i + 1) * m * n]);
+        }
+    }
+    Ok((Tensor::from_vec(out, &shape)?, labels))
+}
+
+/// Sums over each label of `t` that nothing else needs.
+fn shed_dead_labels<T: GemmScalar>(t: Tensor<T>, labels: Vec<u8>, needed: &[u8]) -> Result<Labeled<T>, TnError> {
+    let dead: Vec<usize> = (0..labels.len()).filter(|&i| !needed.contains(&labels[i])).collect();
+    if dead.is_empty() {
+        return Ok((t, labels));
+    }
+    let kept: Vec<u8> = labels.iter().copied().filter(|l| needed.contains(l)).collect();
+    Ok((sum_axes(&t, &dead)?, kept))
+}
+
+/// A network's labels as bits, of which there are at most 64.
+struct Net {
+    /// The labels of each operand.
+    masks: Vec<u64>,
+    /// The dimension of each label.
+    bit_dims: Vec<u128>,
+    out_mask: u64,
+}
+
+fn build_net(inputs: &[Vec<u8>], output: &[u8], shapes: &[&[usize]]) -> Result<Net, TnError> {
+    let mut seen: Vec<u8> = Vec::new();
+    let mut bit_dims: Vec<u128> = Vec::new();
+    for i in 0..inputs.len() {
+        for j in 0..inputs[i].len() {
+            let l = inputs[i][j];
+            if !seen.contains(&l) {
+                if seen.len() == 64 {
+                    return refuse("more than 64 distinct labels".to_string());
+                }
+                seen.push(l);
+                bit_dims.push(shapes[i][j] as u128);
+            }
+        }
+    }
+    let mask_of = |labels: &[u8]| -> u64 {
+        let mut mask = 0;
+        for &l in labels {
+            mask |= 1u64 << position(&seen, l);
+        }
+        mask
+    };
+    let masks = inputs.iter().map(|labels| mask_of(labels)).collect();
+    let out_mask = mask_of(output);
+    Ok(Net { masks, bit_dims, out_mask })
+}
+
+fn size_of_mask(mask: u64, bit_dims: &[u128]) -> u128 {
+    let mut product: u128 = 1;
+    let mut rest = mask;
+    while rest != 0 {
+        product = product.saturating_mul(bit_dims[rest.trailing_zeros() as usize]);
+        rest &= rest - 1;
+    }
+    product
+}
+
+/// The labels of all operands but `i` and `j`, and of the output.
+fn others(active: &[u64], i: usize, j: usize, out_mask: u64) -> u64 {
+    let mut mask = out_mask;
+    for k in 0..active.len() {
+        if k != i && k != j {
+            mask |= active[k];
+        }
+    }
+    mask
+}
+
+/// Replaces the masks at `i` and `j` by one at the end, for `i < j`.
+fn merge(active: &mut Vec<u64>, i: usize, j: usize, merged: u64) {
+    active.remove(j);
+    active.remove(i);
+    active.push(merged);
+}
+
+/// The cheapest path. A path follows opt_einsum: each step takes the operands at `i < j` out of the list, and puts
+/// their contraction at its end.
+fn dp_path(net: &Net) -> Vec<(usize, usize)> {
+    let n = net.masks.len();
+    let full: u64 = (1u64 << n) - 1;
+    let labels_in = |set: u64| -> u64 {
+        let mut mask = 0;
+        for i in 0..n {
+            if set & (1 << i) != 0 {
+                mask |= net.masks[i];
+            }
+        }
+        mask
+    };
+    // What is left of a set's labels once it is contracted.
+    let result_of = |set: u64| -> u64 { labels_in(set) & (labels_in(full & !set) | net.out_mask) };
+    let results: Vec<u64> = (0..=full).map(|set| result_of(set)).collect();
+
+    // The least cost of each set, and one half of its last step.
+    let mut best: Vec<Option<(u128, u64)>> = vec![None; 1 << n];
+    for i in 0..n {
+        best[1 << i] = Some((0, 0));
+    }
+    // A set comes after its subsets, since they are smaller numbers.
+    for set in 1..=full {
+        if set.count_ones() >= 2 {
+            best[set as usize] = best_split(set, &best, &results, &net.bit_dims);
+        }
+    }
+
+    let mut pairs = Vec::new();
+    emit(full, &best, &mut pairs);
+    subset_pairs_to_positions(n, &pairs)
+}
+
+fn best_split(
+    set: u64,
+    best: &[Option<(u128, u64)>],
+    results: &[u64],
+    bit_dims: &[u128],
+) -> Option<(u128, u64)> {
+    let lowest = 1u64 << set.trailing_zeros();
+    let mut found: Option<(u128, u64)> = None;
+    let mut half = (set - 1) & set;
+    while half > 0 {
+        // The half with the lowest operand stands for both.
+        if half & lowest != 0 {
+            let other = set & !half;
+            if let (Some((c1, _)), Some((c2, _))) = (best[half as usize], best[other as usize]) {
+                let step = size_of_mask(results[half as usize] | results[other as usize], bit_dims);
+                let cost = c1.saturating_add(c2).saturating_add(step);
+                if found.is_none_or(|(least, _)| cost < least) {
+                    found = Some((cost, half));
+                }
+            }
+        }
+        half = (half - 1) & set;
+    }
+    found
+}
+
+/// Writes out the steps that build a set, in order.
+fn emit(set: u64, best: &[Option<(u128, u64)>], pairs: &mut Vec<(u64, u64)>) {
+    if set.count_ones() <= 1 {
+        return;
+    }
+    let (_, half) = best[set as usize].expect("dp table complete");
+    let other = set & !half;
+    emit(half, best, pairs);
+    emit(other, best, pairs);
+    pairs.push((half, other));
+}
+
+fn subset_pairs_to_positions(n: usize, pairs: &[(u64, u64)]) -> Vec<(usize, usize)> {
+    let mut active: Vec<u64> = (0..n).map(|i| 1u64 << i).collect();
+    let mut path = Vec::with_capacity(pairs.len());
+    for &(first, second) in pairs {
+        let i = active.iter().position(|&set| set == first).expect("subset active");
+        let j = active.iter().position(|&set| set == second).expect("subset active");
+        let (i, j) = (i.min(j), i.max(j));
+        path.push((i, j));
+        merge(&mut active, i, j, first | second);
+    }
+    path
+}
+
+/// Takes the cheapest step each time, and among equals the one with the smallest result.
+fn greedy_path(net: &Net) -> Vec<(usize, usize)> {
+    let mut active: Vec<u64> = net.masks.clone();
+    let mut path = Vec::new();
+    while active.len() > 1 {
+        let mut pick: Option<(u128, u128, usize, usize)> = None;
+        for i in 0..active.len() {
+            for j in i + 1..active.len() {
+                let union = active[i] | active[j];
+                let cost = size_of_mask(union, &net.bit_dims);
+                let size = size_of_mask(union & others(&active, i, j, net.out_mask), &net.bit_dims);
+                if pick.is_none_or(|(c, s, _, _)| cost < c || cost == c && size < s) {
+                    pick = Some((cost, size, i, j));
+                }
+            }
+        }
+        let (_, _, i, j) = pick.expect("at least one pair");
+        path.push((i, j));
+        let merged = (active[i] | active[j]) & others(&active, i, j, net.out_mask);
+        merge(&mut active, i, j, merged);
+    }
+    path
+}
+
+const DP_MAX_OPERANDS: usize = 14;
+
+/// The order to contract in, for these subscripts and shapes, as positions in opt_einsum's sense.
+pub fn einsum_path(subscripts: &str, shapes: &[&[usize]]) -> Result<Vec<(usize, usize)>, TnError> {
+    let (inputs, output) = parse_terms(subscripts, shapes)?;
+    let net = build_net(&inputs, &output, shapes)?;
+    if net.masks.len() <= DP_MAX_OPERANDS { Ok(dp_path(&net)) } else { Ok(greedy_path(&net)) }
+}
+
+/// A path's cost by our model: for each step, the product of the dimensions of both operands' labels. For tests.
+pub fn path_cost(subscripts: &str, shapes: &[&[usize]], path: &[(usize, usize)]) -> Result<u128, TnError> {
+    let (inputs, output) = parse_terms(subscripts, shapes)?;
+    let net = build_net(&inputs, &output, shapes)?;
+    let mut active = net.masks.clone();
+    let mut total: u128 = 0;
+    for &(i, j) in path {
+        if i >= j || j >= active.len() {
+            return refuse(format!("bad path step ({i}, {j})"));
+        }
+        let union = active[i] | active[j];
+        total = total.saturating_add(size_of_mask(union, &net.bit_dims));
+        let merged = union & others(&active, i, j, net.out_mask);
+        merge(&mut active, i, j, merged);
+    }
+    Ok(total)
+}
+
+// ---- The paths that were found before
+
+type PathMap = HashMap<String, Vec<(usize, usize)>>;
+
+static PATH_CACHE: OnceLock<Mutex<PathMap>> = OnceLock::new();
+
+fn cache() -> &'static Mutex<PathMap> {
+    PATH_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// For tests.
+pub fn einsum_cache_len() -> usize {
+    cache().lock().expect("cache lock").len()
+}
+
+fn cache_key(subscripts: &str, shapes: &[&[usize]]) -> String {
+    let mut key = String::from(subscripts);
+    for shape in shapes {
+        key.push(';');
+        for d in *shape {
+            key.push_str(&d.to_string());
+            key.push('x');
+        }
+    }
+    key
+}
+
+/// For tests.
+pub fn einsum_cache_contains(subscripts: &str, shapes: &[&[usize]]) -> bool {
+    cache().lock().expect("cache lock").contains_key(&cache_key(subscripts, shapes))
+}
+
+fn cached_path(subscripts: &str, shapes: &[&[usize]]) -> Result<Vec<(usize, usize)>, TnError> {
+    let key = cache_key(subscripts, shapes);
+    if let Some(path) = cache().lock().expect("cache lock").get(&key) {
+        return Ok(path.clone());
+    }
+    let path = einsum_path(subscripts, shapes)?;
+    cache().lock().expect("cache lock").insert(key, path.clone());
+    Ok(path)
+}
+
+/// The labels that the output or an operand not in `skip` has.
+fn needed_except<T>(items: &[Labeled<T>], skip: &[usize], output: &[u8]) -> Vec<u8> {
+    let mut needed = output.to_vec();
+    for i in 0..items.len() {
+        if !skip.contains(&i) {
+            for l in &items[i].1 {
+                if !needed.contains(l) {
+                    needed.push(*l);
+                }
+            }
+        }
+    }
+    needed
+}
+
+/// Contracts any number of tensors, as `ij,jk->ik` does two.
+pub fn einsum<T: GemmScalar>(subscripts: &str, operands: &[&Tensor<T>]) -> Result<Tensor<T>, TnError> {
+    let shapes: Vec<&[usize]> = operands.iter().map(|t| t.shape()).collect();
+    let (labels, output) = parse_terms(subscripts, &shapes)?;
+    if operands.is_empty() {
+        return refuse("no operands".to_string());
+    }
+    let path = cached_path(subscripts, &shapes)?;
+    let mut items: Vec<Labeled<T>> = Vec::new();
+    for i in 0..operands.len() {
+        items.push(((*operands[i]).clone(), labels[i].clone()));
+    }
+
+    // Labels that nothing else needs, as j in `ij->i`, are summed over first.
+    for i in 0..items.len() {
+        let needed = needed_except(&items, &[i], &output);
+        let (t, l) = items[i].clone();
+        items[i] = shed_dead_labels(t, l, &needed)?;
+    }
+
+    for &(i, j) in &path {
+        let keep = needed_except(&items, &[i, j], &output);
+        let (b, lb) = items.remove(j);
+        let (a, la) = items.remove(i);
+        let (t, l) = pair_contract(&a, &la, &b, &lb, &keep)?;
+        items.push(shed_dead_labels(t, l, &keep)?);
+    }
+
+    let (t, current) = items.pop().expect("one item remains");
+    if current == output {
+        return Ok(t);
+    }
+    Ok(t.permute(&positions(&current, &[&output]))?.contiguous())
+}
+
+#[cfg(test)]
+mod tests;

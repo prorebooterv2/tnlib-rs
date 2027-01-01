@@ -1,0 +1,22 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# The tests that the Rust crate ignores because they are heavy. `bazel test //...` leaves them out, since they are tagged
+# "manual". README.md says how to run them.
+rattle_library(
+    name = "alg_heavy",
+    proved = False,
+    deps = [
+        "//tn_alg",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "alg_heavy_test",
+    size = "large",
+    crate = ":alg_heavy",
+    o3 = True,
+    proved = False,
+    tags = ["manual"],
+    whole_program = True,
+)

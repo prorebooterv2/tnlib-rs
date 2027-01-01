@@ -1,0 +1,198 @@
+//! Time evolution by gates on neighbouring sites (TEBD), for finite chains and for infinite ones with a cell of two sites.
+//!
+//! A sweep over a finite chain applies the gates from left to right. That is a product formula of first order for the
+//! exponential of the sum of all terms, and each truncation is the best one, since the sites on both sides are orthonormal.
+//! In imaginary time, the energy that the state goes to is off by O(dt²).
+
+use crate::mps::Mps;
+use crate::tools::{Cut, adjoint, cut, elements, number, only, real, refuse, scale_axis, truncation, unit_spectrum};
+use tn_core::{Scalar, Tensor, TnError, matmul, tensordot};
+use tn_linalg::{LinalgScalar, TruncationSpec, eigh};
+
+/// exp(τ·h) for a Hermitian operator on two sites, a (d², d²) matrix in the order of `kron`. The gate has the legs
+/// (o1, o2, i1, i2). τ is -dt in imaginary time, and -i·dt in real time.
+pub fn two_site_gate<T: LinalgScalar>(h: &Tensor<T>, tau: T) -> Result<Tensor<T>, TnError> {
+    let n = if h.ndim() == 2 && h.shape()[0] == h.shape()[1] { h.shape()[0] } else { 0 };
+    let d = (n as f64).sqrt().round() as usize;
+    if n == 0 || d * d != n {
+        return refuse("two_site_gate: h must be a (d², d²) matrix");
+    }
+    let found = eigh(h)?;
+    let factors: Vec<T> = found.values.iter_logical().map(|x| Scalar::exp(tau * T::from_real(x))).collect();
+    let mut data = Vec::with_capacity(n * n);
+    for row in elements(&found.vectors.contiguous()).chunks(n) {
+        for (&x, &factor) in row.iter().zip(factors.iter()) {
+            data.push(x * factor);
+        }
+    }
+    matmul(&Tensor::from_vec(data, &[n, n])?, &adjoint(&found.vectors))?.reshape(&[d, d, d, d])
+}
+
+/// Applies a gate to the middle legs of a tensor (l, p1, p2, r).
+fn apply<T: LinalgScalar>(theta: &Tensor<T>, gate: &Tensor<T>) -> Result<Tensor<T>, TnError> {
+    tensordot(theta, gate, &[1, 2], &[2, 3])?.permute(&[0, 2, 3, 1])
+}
+
+/// Applies one gate to each bond, from left to right, and truncates it.
+///
+/// `psi` should have orthonormal rows in all sites but the first. It then has orthonormal columns in all but the last. Each
+/// truncation is followed by a normalization.
+pub fn tebd_sweep<T: LinalgScalar>(
+    psi: &mut Mps<T>,
+    gates: &[Tensor<T>],
+    spec: &TruncationSpec,
+) -> Result<(), TnError> {
+    if gates.len() + 1 != psi.n_sites() {
+        return refuse("tebd_sweep: need one gate per bond (L−1)");
+    }
+    for (k, gate) in gates.iter().enumerate() {
+        let theta = tensordot(psi.site(k), psi.site(k + 1), &[2], &[0])?;
+        let Cut { left, values, right, .. } = cut(&apply(&theta, gate)?, spec)?;
+        psi.set_site(k, left);
+        psi.set_site(k + 1, scale_axis(&right, 0, &unit_spectrum(&values)));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct TebdConfig {
+    /// The largest dimension of a bond.
+    pub max_bond_dim: usize,
+    /// The largest relative error of each truncation, as in `TruncationSpec`.
+    pub svd_trunc_err: Option<f64>,
+}
+
+impl Default for TebdConfig {
+    fn default() -> Self {
+        TebdConfig { max_bond_dim: 32, svd_trunc_err: None }
+    }
+}
+
+pub struct Tebd;
+
+impl Tebd {
+    /// Applies exp(τ·h) for each bond's operator in `bond_h`, `n_steps` times. The result has norm 1, also in imaginary time.
+    pub fn evolve<T: LinalgScalar>(
+        psi0: &Mps<T>,
+        bond_h: &[Tensor<T>],
+        tau: T,
+        n_steps: usize,
+        cfg: &TebdConfig,
+    ) -> Result<Mps<T>, TnError> {
+        if bond_h.len() + 1 != psi0.n_sites() {
+            return refuse("Tebd::evolve: need one bond operator per bond (L−1)");
+        }
+        let mut gates = Vec::with_capacity(bond_h.len());
+        for h in bond_h {
+            gates.push(two_site_gate(h, tau)?);
+        }
+        let spec = truncation(cfg.max_bond_dim, cfg.svd_trunc_err);
+        let mut psi = psi0.clone();
+        for _ in 0..n_steps {
+            psi.canonicalize_right()?;
+            psi.normalize()?;
+            tebd_sweep(&mut psi, &gates, &spec)?;
+        }
+        psi.normalize()?;
+        Ok(psi)
+    }
+}
+
+/// A state of an infinite chain that repeats every two sites, A and B, in Vidal's form.
+///
+/// The sites have the legs (left, physical, right). `lambdas` has the singular values of the bond from A to B, and then
+/// those of the bond from B to A.
+#[derive(Debug, Clone)]
+pub struct ITebdState<T> {
+    pub gammas: [Tensor<T>; 2],
+    pub lambdas: [Vec<f64>; 2],
+}
+
+/// One over each value, or 0 for those that are at most 1e-10 of the largest.
+pub(crate) fn pinv(values: &[f64]) -> Vec<f64> {
+    let mut largest = 0.0f64;
+    for &x in values {
+        largest = largest.max(x);
+    }
+    values.iter().map(|&x| if x > 1e-10 * largest { 1.0 / x } else { 0.0 }).collect()
+}
+
+impl<T: LinalgScalar> ITebdState<T> {
+    /// The product of the basis states with these numbers on A and B.
+    pub fn product(d: usize, basis: [usize; 2]) -> Result<Self, TnError> {
+        let mut a = Tensor::zeros(&[1, d, 1]);
+        a.set(&[0, basis[0], 0], T::one())?;
+        let mut b = Tensor::zeros(&[1, d, 1]);
+        b.set(&[0, basis[1], 0], T::one())?;
+        Ok(ITebdState { gammas: [a, b], lambdas: [vec![1.0], vec![1.0]] })
+    }
+
+    /// The two sites around bond `c` with the singular values of that bond and of both outer ones, as (l, p1, p2, r).
+    fn theta(&self, c: usize) -> Result<Tensor<T>, TnError> {
+        let other = 1 - c;
+        let first = scale_axis(&self.gammas[c], 0, &self.lambdas[other]);
+        let first = scale_axis(&first, 2, &self.lambdas[c]);
+        let second = scale_axis(&self.gammas[other], 2, &self.lambdas[other]);
+        tensordot(&first, &second, &[2], &[0])
+    }
+
+    /// The expectation value on bond `c` of a (d², d²) operator, whatever the state's norm.
+    pub fn bond_energy(&self, h: &Tensor<T>, c: usize) -> Result<f64, TnError> {
+        let theta = self.theta(c)?;
+        let s = theta.shape();
+        let theta = theta.reshape(&[s[0], s[1] * s[2], s[3]])?;
+        let image = tensordot(&theta, h, &[1], &[1])?; // (l, r, out)
+        let bra = theta.conj();
+        let value = tensordot(&bra, &image, &[0, 1, 2], &[0, 2, 1])?;
+        let norm = tensordot(&bra, &theta, &[0, 1, 2], &[0, 1, 2])?;
+        Ok(real(only(&value)) / real(only(&norm)))
+    }
+
+    /// The mean of the energies of both bonds, if `h` is the operator on each.
+    pub fn energy_per_site(&self, h: &Tensor<T>) -> Result<f64, TnError> {
+        Ok(0.5 * (self.bond_energy(h, 0)? + self.bond_energy(h, 1)?))
+    }
+}
+
+pub struct ITebd;
+
+impl ITebd {
+    /// Applies the gate to the bond from A to B, and then to the one from B to A.
+    pub fn step<T: LinalgScalar>(
+        state: &mut ITebdState<T>,
+        gate: &Tensor<T>,
+        spec: &TruncationSpec,
+    ) -> Result<(), TnError> {
+        for c in 0..2 {
+            let other = 1 - c;
+            let Cut { left, values, right, .. } = cut(&apply(&state.theta(c)?, gate)?, spec)?;
+            // The outer singular values were multiplied in, and are divided out again.
+            let outer = pinv(&state.lambdas[other]);
+            state.gammas[c] = scale_axis(&left, 0, &outer);
+            state.gammas[other] = scale_axis(&right, 2, &outer);
+            state.lambdas[c] = unit_spectrum(&values);
+        }
+        Ok(())
+    }
+
+    /// Imaginary time evolution under the operator `h` on each bond, by `n` steps of size `dt` for each `(dt, n)`.
+    pub fn evolve<T: LinalgScalar>(
+        state0: &ITebdState<T>,
+        h: &Tensor<T>,
+        schedule: &[(f64, usize)],
+        max_bond_dim: usize,
+    ) -> Result<ITebdState<T>, TnError> {
+        let spec = truncation(max_bond_dim, None);
+        let mut state = state0.clone();
+        for &(dt, n) in schedule {
+            let gate = two_site_gate(h, number(-dt))?;
+            for _ in 0..n {
+                Self::step(&mut state, &gate, &spec)?;
+            }
+        }
+        Ok(state)
+    }
+}
+
+#[cfg(test)]
+mod tests;

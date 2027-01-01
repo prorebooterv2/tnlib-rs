@@ -1,0 +1,103 @@
+//! The eigenvalues of a small symmetric tridiagonal matrix, by implicit QR iteration with Wilkinson's shift.
+
+use crate::scalar::LinalgReal;
+use crate::svd::SvdError;
+use crate::svd::iterate::{Rows, givens};
+
+/// Sweeps for each eigenvalue, on average. Fewer than two are usual.
+const SWEEPS: usize = 30;
+
+/// Takes the matrix with diagonal `d`, and `e` beside it, to the diagonal one of its eigenvalues, in no order. The
+/// rotations are applied to `vectors`. It stops at the precision of `R`.
+pub fn iterate<R: LinalgReal>(d: &mut [f64], e: &mut [f64], vectors: &mut Rows<R>) -> Result<(), SvdError> {
+    iterate_up_to(SWEEPS, d, e, vectors)
+}
+
+fn iterate_up_to<R: LinalgReal>(
+    sweeps: usize,
+    d: &mut [f64],
+    e: &mut [f64],
+    vectors: &mut Rows<R>,
+) -> Result<(), SvdError> {
+    let n = d.len();
+    let mut largest = 0.0f64;
+    for &x in d.iter().chain(e.iter()) {
+        largest = largest.max(x.abs());
+    }
+    let mut sweeps_left = sweeps * n;
+    let mut high = n - 1;
+    while high > 0 {
+        // The last block with nothing negligible beside its diagonal.
+        let mut low = high;
+        while low > 0 {
+            let x = e[low - 1].abs();
+            if x <= R::epsilon() * (d[low - 1].abs() + d[low].abs()) || x <= f64::EPSILON * largest {
+                e[low - 1] = 0.0;
+                break;
+            }
+            low -= 1;
+        }
+        if low == high {
+            high -= 1;
+            continue;
+        }
+        if sweeps_left == 0 {
+            return Err(SvdError::NoConvergence);
+        }
+        sweeps_left -= 1;
+        sweep(d, e, low, high, vectors);
+    }
+    Ok(())
+}
+
+fn sweep<R: LinalgReal>(d: &mut [f64], e: &mut [f64], low: usize, high: usize, vectors: &mut Rows<R>) {
+    // The eigenvalue of the last two rows and columns that is closer to the last number.
+    let (half, beside) = ((d[high - 1] - d[high]) / 2.0, e[high - 1]);
+    let root = (half * half + beside * beside).sqrt();
+    let shift = d[high] - beside * beside / (half + root.copysign(half));
+
+    let mut x = d[low] - shift;
+    let mut z = e[low];
+    for k in low..high {
+        let (c, s, r) = givens(x, z);
+        if k > low {
+            e[k - 1] = r;
+        }
+        let (first, second, cross) = (d[k], d[k + 1], e[k]);
+        let twice = 2.0 * c * s * cross;
+        d[k] = c * c * first + s * s * second + twice;
+        d[k + 1] = s * s * first + c * c * second - twice;
+        e[k] = c * s * (second - first) + (c * c - s * s) * cross;
+        x = e[k];
+        if k + 1 < high {
+            z = s * e[k + 1];
+            e[k + 1] *= c;
+        }
+        vectors.rotate(k, k + 1, c, s);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn values_only(sweeps: usize, d: &mut [f64], e: &mut [f64]) -> Result<(), SvdError> {
+        let mut none: [f64; 0] = [];
+        iterate_up_to(sweeps, d, e, &mut Rows { numbers: &mut none, stride: 0, first: 0, from: 0, to: 0 })
+    }
+
+    #[test]
+    fn too_few_sweeps_are_an_error() {
+        assert_eq!(values_only(0, &mut vec![1.0, 2.0, 3.0], &mut vec![1.0; 2]), Err(SvdError::NoConvergence));
+        assert_eq!(values_only(SWEEPS, &mut vec![1.0, 2.0, 3.0], &mut vec![1.0; 2]), Ok(()));
+    }
+
+    #[test]
+    fn a_nan_is_an_error_and_not_a_hang() {
+        for at in 0..5 {
+            let mut e = vec![1.0; 5];
+            e[at] = f64::NAN;
+            assert_eq!(values_only(SWEEPS, &mut vec![1.0; 6], &mut e), Err(SvdError::NoConvergence));
+        }
+    }
+}

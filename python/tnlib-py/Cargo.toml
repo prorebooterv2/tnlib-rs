@@ -1,0 +1,23 @@
+[package]
+name = "tnlib-py"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Python bindings for the tnlib-rs tensor-network framework"
+license = "Apache-2.0"
+
+[lib]
+name = "tnlib"
+crate-type = ["cdylib"]
+
+[dependencies]
+tn-core = { path = "../../crates/tn-core" }
+tn-linalg = { path = "../../crates/tn-linalg" }
+tn-net = { path = "../../crates/tn-net" }
+tn-alg = { path = "../../crates/tn-alg" }
+num-complex = "0.4"
+pyo3 = { version = "0.29.2", features = ["extension-module", "abi3-py311"] }
+numpy = "0.29.0"
+
+# standalone crate: NOT a member of the root workspace (needs libpython-free gate)
+[workspace]

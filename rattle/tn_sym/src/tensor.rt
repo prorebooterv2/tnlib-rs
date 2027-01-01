@@ -1,0 +1,471 @@
+//! Tensors of which only the blocks that conserve the charge are stored (docs/refs/m08-symtensor.md).
+
+use crate::index::TensorIndex;
+use crate::places::{DensePlaces, for_each_sum, rows_and_columns};
+use crate::refuse;
+use crate::symmetry::{Flow, Symmetry};
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+use tn_core::random::RandomScalar;
+use tn_core::{Scalar, Tensor, TnError};
+
+/// The canonical charge of each leg.
+pub type BlockKey = Vec<i64>;
+
+/// The keys of all blocks whose net charge is the target, which is the identity by default. They are ascending.
+pub fn valid_block_keys(indices: &[TensorIndex], target: Option<i64>) -> Vec<BlockKey> {
+    let Some((last, others)) = indices.split_last() else {
+        return vec![vec![]];
+    };
+    let symmetry = indices[0].symmetry();
+    let target = symmetry.canonicalize(target.unwrap_or(symmetry.identity()));
+    let mut keys = Vec::new();
+    let mut key = Vec::with_capacity(indices.len());
+    complete_keys(symmetry, others, last, target, symmetry.identity(), &mut key, &mut keys);
+    keys
+}
+
+/// Adds each valid key that starts with `key`, whose net charge is `net`. The last leg's charge follows from the others.
+fn complete_keys(
+    symmetry: &Symmetry,
+    others: &[TensorIndex],
+    last: &TensorIndex,
+    target: i64,
+    net: i64,
+    key: &mut BlockKey,
+    keys: &mut Vec<BlockKey>,
+) {
+    if key.len() == others.len() {
+        let q = symmetry.flow_charge(last.flow(), symmetry.fuse(target, symmetry.dual(net)));
+        if last.has_sector(q) {
+            let mut whole = Vec::with_capacity(key.len() + 1);
+            whole.extend_from_slice(key);
+            whole.push(q);
+            keys.push(whole);
+        }
+        return;
+    }
+    let index = &others[key.len()];
+    for &q in index.sectors() {
+        let next = symmetry.fuse(net, symmetry.flow_charge(index.flow(), q));
+        key.push(q);
+        complete_keys(symmetry, others, last, target, next, key, keys);
+        key.pop();
+    }
+}
+
+/// The shape of the block with this key.
+pub(crate) fn block_shape(indices: &[TensorIndex], key: &[i64]) -> Vec<usize> {
+    let mut shape = Vec::with_capacity(key.len());
+    for i in 0..key.len() {
+        shape.push(indices[i].multiplicity(key[i]) as usize);
+    }
+    shape
+}
+
+/// The valid keys whose blocks have elements, with the blocks' shapes.
+pub(crate) fn valid_blocks(indices: &[TensorIndex]) -> Vec<(BlockKey, Vec<usize>)> {
+    let mut found = Vec::new();
+    for key in valid_block_keys(indices, None) {
+        let shape = block_shape(indices, &key);
+        if !shape.contains(&0) {
+            found.push((key, shape));
+        }
+    }
+    found
+}
+
+/// Legs of different groups have no charge in common.
+pub(crate) fn check_one_symmetry(indices: &[TensorIndex]) -> Result<(), TnError> {
+    for index in indices {
+        if index.symmetry() != indices[0].symmetry() {
+            return refuse(format!(
+                "leg {:?} has the symmetry {:?}, but the first leg has {:?}",
+                index.label(),
+                index.symmetry(),
+                indices[0].symmetry()
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn gate_fermionic(indices: &[TensorIndex], what: &str) -> Result<(), TnError> {
+    match indices.first() {
+        Some(first) if first.symmetry().is_fermionic() => Err(TnError::Backend(what.to_string())),
+        _ => Ok(()),
+    }
+}
+
+/// A tensor with blocks. Each key conserves the charge, and each block has the shape that the legs' sectors give.
+///
+/// A block's elements are in the order of its states in `TensorIndex::charges`. The type has no bound on `T`, for the
+/// reason that `Tensor` has none.
+#[derive(Debug, Clone)]
+pub struct SymmetricTensor<T> {
+    /// Ascending by key, with no key twice.
+    blocks: Vec<(BlockKey, Tensor<T>)>,
+    indices: Vec<TensorIndex>,
+}
+
+impl<T: Scalar> SymmetricTensor<T> {
+    /// From blocks, whose keys are made canonical. Two keys that stand for one block are an error.
+    pub fn new(blocks: BTreeMap<BlockKey, Tensor<T>>, indices: Vec<TensorIndex>) -> Result<Self, TnError> {
+        let mut canonical: BTreeMap<BlockKey, Tensor<T>> = BTreeMap::new();
+        for (key, block) in blocks {
+            let key: BlockKey = match indices.first() {
+                Some(first) => key.iter().map(|&q| first.symmetry().canonicalize(q)).collect(),
+                None => key,
+            };
+            if canonical.contains_key(&key) {
+                return refuse(format!(
+                    "two representatives of sector {key:?} label different blocks; \
+                     combine them before constructing the tensor"
+                ));
+            }
+            canonical.insert(key, block);
+        }
+        check_one_symmetry(&indices)?;
+        for (key, block) in &canonical {
+            check_block(&indices, key, block)?;
+        }
+        Ok(Self::from_sorted(canonical.into_iter().collect(), indices))
+    }
+
+    /// From blocks that meet the type's conditions.
+    pub(crate) fn from_sorted(blocks: Vec<(BlockKey, Tensor<T>)>, indices: Vec<TensorIndex>) -> Self {
+        SymmetricTensor { blocks, indices }
+    }
+
+    /// The same in any order.
+    pub(crate) fn from_unsorted(blocks: Vec<(BlockKey, Tensor<T>)>, indices: Vec<TensorIndex>) -> Self {
+        let mut blocks = blocks;
+        blocks.sort_by(|a, b| a.0.cmp(&b.0));
+        SymmetricTensor { blocks, indices }
+    }
+
+    /// Zeros in every valid block.
+    pub fn zeros(indices: Vec<TensorIndex>) -> Result<Self, TnError> {
+        check_one_symmetry(&indices)?;
+        let mut blocks = Vec::new();
+        for (key, shape) in valid_blocks(&indices) {
+            blocks.push((key, Tensor::zeros(&shape)));
+        }
+        Ok(Self::from_sorted(blocks, indices))
+    }
+
+    pub fn indices(&self) -> &[TensorIndex] {
+        &self.indices
+    }
+
+    pub fn ndim(&self) -> usize {
+        self.indices.len()
+    }
+
+    pub fn n_blocks(&self) -> usize {
+        self.blocks.len()
+    }
+
+    /// The keys of the blocks that are stored, ascending.
+    pub fn block_keys(&self) -> Vec<BlockKey> {
+        self.blocks.iter().map(|entry| entry.0.clone()).collect()
+    }
+
+    pub fn block(&self, key: &[i64]) -> Option<&Tensor<T>> {
+        let (mut low, mut high) = (0, self.blocks.len());
+        while low < high {
+            let middle = low + (high - low) / 2;
+            match self.blocks[middle].0.as_slice().cmp(key) {
+                Ordering::Less => low = middle + 1,
+                Ordering::Greater => high = middle,
+                Ordering::Equal => return Some(&self.blocks[middle].1),
+            }
+        }
+        None
+    }
+
+    /// The blocks, ascending by key.
+    pub fn blocks(&self) -> impl Iterator<Item = (&BlockKey, &Tensor<T>)> {
+        self.blocks.iter().map(|entry| (&entry.0, &entry.1))
+    }
+
+    pub(crate) fn block_list(&self) -> &[(BlockKey, Tensor<T>)] {
+        &self.blocks
+    }
+
+    /// The dimension of each leg.
+    pub fn dense_shape(&self) -> Vec<usize> {
+        self.indices.iter().map(|i| i.dim()).collect()
+    }
+
+    /// Takes the valid blocks out of a dense tensor. An element outside them that is a NaN or larger than `tol` is an error,
+    /// unless `tol` is infinite.
+    pub fn from_dense(dense: &Tensor<T>, indices: Vec<TensorIndex>, tol: f64) -> Result<Self, TnError> {
+        check_one_symmetry(&indices)?;
+        let dims: Vec<usize> = indices.iter().map(|i| i.dim()).collect();
+        if dense.shape() != dims.as_slice() {
+            return Err(TnError::ShapeMismatch { expected: dims, got: dense.shape().to_vec() });
+        }
+        let dense = dense.contiguous();
+        let from = dense.contiguous_slice().expect("contiguous() is canonical");
+        let mut is_inside = vec![false; if tol.is_finite() { from.len() } else { 0 }];
+        let places = DensePlaces::new(&indices);
+        let mut blocks = Vec::new();
+        for (key, shape) in valid_blocks(&indices) {
+            let lists = places.of_block(&key);
+            let data = gather(from, &lists, &shape);
+            if tol.is_finite() {
+                mark(&mut is_inside, &lists);
+            }
+            blocks.push((key, Tensor::from_vec(data, &shape)?));
+        }
+        for i in 0..is_inside.len() {
+            if !is_inside[i] {
+                let size = T::widen(from[i].abs_sq());
+                if size > tol * tol || size.is_nan() {
+                    return refuse(format!(
+                        "dense data has non-zero elements outside symmetry-allowed \
+                         sectors (|x|² = {size:e} at flat position {i})"
+                    ));
+                }
+            }
+        }
+        Ok(Self::from_sorted(blocks, indices))
+    }
+
+    /// The whole tensor, with its zeros.
+    pub fn todense(&self) -> Tensor<T> {
+        let shape = self.dense_shape();
+        let mut length = 1usize;
+        for &d in &shape {
+            length *= d;
+        }
+        let mut out = vec![T::zero(); length];
+        let places = DensePlaces::new(&self.indices);
+        for (key, block) in &self.blocks {
+            let block = block.contiguous();
+            let from = block.contiguous_slice().expect("contiguous() is canonical");
+            scatter(from, &places.of_block(key), &mut out);
+        }
+        Tensor::from_vec(out, &shape).expect("the length is the shape's")
+    }
+}
+
+fn check_block<T: Scalar>(indices: &[TensorIndex], key: &[i64], block: &Tensor<T>) -> Result<(), TnError> {
+    if key.len() != indices.len() {
+        return refuse(format!("block key {key:?} has {} charges for a rank-{} tensor", key.len(), indices.len()));
+    }
+    if let Some(first) = indices.first() {
+        let symmetry = first.symmetry();
+        let legs: Vec<(i64, Flow)> = (0..key.len()).map(|i| (key[i], indices[i].flow())).collect();
+        if !symmetry.is_conserved(&legs, None) {
+            return refuse(format!(
+                "block {key:?} violates charge conservation (fused {} != identity {})",
+                symmetry.net_charge(&legs),
+                symmetry.identity()
+            ));
+        }
+    }
+    let shape = block_shape(indices, key);
+    if block.shape() != shape.as_slice() {
+        return refuse(format!("block {key:?} has shape {:?}, expected {shape:?}", block.shape()));
+    }
+    // An empty block has the right shape for a charge that a leg lacks.
+    for i in 0..key.len() {
+        if !indices[i].has_sector(key[i]) {
+            return refuse(format!("block {key:?}: leg {:?} has no charge {}", indices[i].label(), key[i]));
+        }
+    }
+    Ok(())
+}
+
+/// A block's elements from the dense tensor's.
+fn gather<T: Scalar>(from: &[T], lists: &[&[usize]], shape: &[usize]) -> Vec<T> {
+    let (rows, columns) = rows_and_columns(lists);
+    let mut length = 1;
+    for &d in shape {
+        length *= d;
+    }
+    let mut data = Vec::with_capacity(length);
+    for_each_sum(rows, |row| {
+        let from = &from[row..];
+        for &column in columns {
+            data.push(from[column]);
+        }
+    });
+    data
+}
+
+/// Puts a block's elements where they belong in the dense tensor.
+fn scatter<T: Scalar>(from: &[T], lists: &[&[usize]], to: &mut [T]) {
+    let (rows, columns) = rows_and_columns(lists);
+    let mut at = 0;
+    for_each_sum(rows, |row| {
+        let to = &mut to[row..];
+        let from = &from[at..at + columns.len()];
+        for j in 0..columns.len() {
+            to[columns[j]] = from[j];
+        }
+        at += columns.len();
+    });
+}
+
+fn mark(is_inside: &mut [bool], lists: &[&[usize]]) {
+    let (rows, columns) = rows_and_columns(lists);
+    for_each_sum(rows, |row| {
+        let inside = &mut is_inside[row..];
+        for &column in columns {
+            inside[column] = true;
+        }
+    });
+}
+
+impl<T: RandomScalar> SymmetricTensor<T> {
+    /// Standard normal numbers in every valid block. The block at place `i` among the valid keys takes the seed `seed + i`.
+    pub fn rand_normal(indices: Vec<TensorIndex>, seed: u64) -> Result<Self, TnError> {
+        check_one_symmetry(&indices)?;
+        let mut blocks = Vec::new();
+        let keys = valid_block_keys(&indices, None);
+        let mut i = 0u64;
+        for key in keys {
+            let shape = block_shape(&indices, &key);
+            if !shape.contains(&0) {
+                blocks.push((key, Tensor::rand_normal(&shape, seed.wrapping_add(i))));
+            }
+            i += 1;
+        }
+        Ok(Self::from_sorted(blocks, indices))
+    }
+}
+
+impl<T: Scalar> SymmetricTensor<T> {
+    /// The same keys, with a function of each block, for other legs with the same sectors.
+    fn map_blocks(&self, indices: Vec<TensorIndex>, f: impl Fn(&Tensor<T>) -> Tensor<T>) -> Self {
+        let blocks = self.blocks.iter().map(|entry| (entry.0.clone(), f(&entry.1))).collect();
+        Self::from_sorted(blocks, indices)
+    }
+
+    /// The complex conjugate of each element, with the same legs.
+    pub fn conj(&self) -> Self {
+        self.map_blocks(self.indices.clone(), |block| block.conj())
+    }
+
+    /// The same with each leg's direction flipped. This is what the tensor contracts with.
+    pub fn bar(&self) -> Self {
+        self.map_blocks(self.indices.iter().map(|i| i.flip_flow()).collect(), |block| block.conj())
+    }
+
+    /// The complex conjugate of each element, with the dual of each leg.
+    pub fn dagger(&self) -> Result<Self, TnError> {
+        gate_fermionic(
+            &self.indices,
+            "dagger on fermionic symmetries requires Koszul sign application (lands in milestone M21)",
+        )?;
+        let Some(first) = self.indices.first() else {
+            return Ok(self.clone());
+        };
+        let symmetry = first.symmetry();
+        let mut blocks = Vec::with_capacity(self.blocks.len());
+        for (key, block) in &self.blocks {
+            let dual: BlockKey = key.iter().map(|&q| symmetry.canonicalize(symmetry.dual(q))).collect();
+            blocks.push((dual, block.conj()));
+        }
+        Ok(Self::from_unsorted(blocks, self.indices.iter().map(|i| i.dual()).collect()))
+    }
+
+    /// Reorders the legs. `axes` has to be a permutation of `0..ndim`.
+    pub fn transpose(&self, axes: &[usize]) -> Result<Self, TnError> {
+        gate_fermionic(
+            &self.indices,
+            "transpose on fermionic symmetries requires Koszul sign application (lands in milestone M21)",
+        )?;
+        let ndim = self.ndim();
+        let is_permutation = axes.len() == ndim && (0..ndim).all(|i| axes.contains(&i));
+        if !is_permutation {
+            return Err(TnError::InvalidAxes { axes: axes.to_vec(), ndim });
+        }
+        let mut blocks = Vec::with_capacity(self.blocks.len());
+        for (key, block) in &self.blocks {
+            let moved: BlockKey = axes.iter().map(|&a| key[a]).collect();
+            blocks.push((moved, block.permute(axes)?.contiguous()));
+        }
+        Ok(Self::from_unsorted(blocks, axes.iter().map(|&a| self.indices[a].clone()).collect()))
+    }
+
+    /// Combines two tensors with the same legs. A block that only one has is given to `only_a` or `only_b`.
+    pub(crate) fn zip_blocks(
+        &self,
+        other: &Self,
+        both: impl Fn(&Tensor<T>, &Tensor<T>) -> Tensor<T>,
+        only_b: impl Fn(&Tensor<T>) -> Tensor<T>,
+    ) -> Result<Self, TnError> {
+        if self.indices != other.indices {
+            return refuse("SymmetricTensor arithmetic requires identical indices".to_string());
+        }
+        let (a, b) = (&self.blocks, &other.blocks);
+        let mut blocks = Vec::with_capacity(a.len().max(b.len()));
+        let (mut i, mut j) = (0, 0);
+        while i < a.len() || j < b.len() {
+            let order = if j == b.len() {
+                Ordering::Less
+            } else if i == a.len() {
+                Ordering::Greater
+            } else {
+                a[i].0.cmp(&b[j].0)
+            };
+            match order {
+                Ordering::Less => {
+                    blocks.push(a[i].clone());
+                    i += 1;
+                }
+                Ordering::Greater => {
+                    blocks.push((b[j].0.clone(), only_b(&b[j].1)));
+                    j += 1;
+                }
+                Ordering::Equal => {
+                    blocks.push((a[i].0.clone(), both(&a[i].1, &b[j].1)));
+                    i += 1;
+                    j += 1;
+                }
+            }
+        }
+        Ok(Self::from_sorted(blocks, self.indices.clone()))
+    }
+
+    /// The sum. A block that only one tensor has counts as zeros in the other.
+    pub fn add(&self, other: &Self) -> Result<Self, TnError> {
+        self.zip_blocks(other, |a, b| a + b, |b| b.clone())
+    }
+
+    pub fn sub(&self, other: &Self) -> Result<Self, TnError> {
+        self.zip_blocks(other, |a, b| a - b, |b| -b)
+    }
+
+    pub fn scale(&self, s: T) -> Self {
+        self.map_blocks(self.indices.clone(), |block| block.scale(s))
+    }
+
+    /// The Frobenius norm.
+    pub fn norm(&self) -> f64 {
+        let mut total = 0.0;
+        for entry in &self.blocks {
+            let norm = T::widen(entry.1.norm());
+            total += norm * norm;
+        }
+        total.sqrt()
+    }
+
+    /// The size of the largest element, or zero if there is none.
+    pub fn max_abs(&self) -> f64 {
+        let mut largest = 0.0f64;
+        for entry in &self.blocks {
+            for x in entry.1.iter_logical() {
+                largest = largest.max(T::widen(x.abs()));
+            }
+        }
+        largest
+    }
+}
+
+#[cfg(test)]
+mod tests;

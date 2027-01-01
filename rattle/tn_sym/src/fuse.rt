@@ -1,0 +1,244 @@
+//! Fuses two legs into one, and splits it again.
+//!
+//! The Rust crate goes through the dense tensor. These copy each block's elements to their new places, with the same
+//! result: every valid block of the new legs, also those that are zero because the tensor lacks them.
+
+use crate::index::{FuseInfo, TensorIndex};
+use crate::places::sector_states;
+use crate::refuse;
+use crate::symmetry::Flow;
+use crate::tensor::{BlockKey, SymmetricTensor, gate_fermionic, valid_blocks};
+use tn_core::{Scalar, Tensor, TnError};
+
+/// The charge of each state of the fused leg. State `i` of `a` and state `j` of `b` give the state `i * b.dim() + j`.
+///
+/// The fused leg adds to a tensor's charge what its parents do together.
+fn fused_charges(a: &TensorIndex, b: &TensorIndex, fused_flow: Flow) -> Vec<i64> {
+    let symmetry = a.symmetry();
+    let (charges_a, charges_b) = (a.charges(), b.charges());
+    let mut fused = Vec::with_capacity(charges_a.len() * charges_b.len());
+    for &qa in &charges_a {
+        for &qb in &charges_b {
+            let both = symmetry.fuse(symmetry.flow_charge(a.flow(), qa), symmetry.flow_charge(b.flow(), qb));
+            fused.push(symmetry.canonicalize(symmetry.flow_charge(fused_flow, both)));
+        }
+    }
+    fused
+}
+
+/// How the states of two legs are placed in the sectors of the leg that they were fused into.
+struct Pairing {
+    /// The states of each sector, for both parents.
+    states_a: Vec<Vec<usize>>,
+    states_b: Vec<Vec<usize>>,
+    dim_b: usize,
+    /// For each state of the fused leg, its place in its sector.
+    ranks: Vec<usize>,
+}
+
+impl Pairing {
+    fn new(a: &TensorIndex, b: &TensorIndex, fused: &TensorIndex) -> Self {
+        let mut ranks = vec![0; fused.dim()];
+        for states in sector_states(fused) {
+            for i in 0..states.len() {
+                ranks[states[i]] = i;
+            }
+        }
+        Pairing { states_a: sector_states(a), states_b: sector_states(b), dim_b: b.dim(), ranks }
+    }
+
+    /// The places in the fused sector of all pairs of states from two sectors, by number.
+    fn of_sectors(&self, a: usize, b: usize) -> Vec<usize> {
+        let (states_a, states_b) = (&self.states_a[a], &self.states_b[b]);
+        let mut places = Vec::with_capacity(states_a.len() * states_b.len());
+        for &i in states_a {
+            for &j in states_b {
+                places.push(self.ranks[i * self.dim_b + j]);
+            }
+        }
+        places
+    }
+}
+
+fn sector_of(index: &TensorIndex, q: i64) -> usize {
+    index.sectors().binary_search(&q).expect("a block's charges are among the leg's")
+}
+
+fn product(shape: &[usize]) -> usize {
+    let mut n = 1;
+    for &d in shape {
+        n *= d;
+    }
+    n
+}
+
+/// Copies rows of `width` elements. In each of `left` parts, row `p` of `from` becomes row `places[p]` of `to`, whose parts
+/// have `to_rows` rows.
+fn spread_rows<T: Copy>(left: usize, width: usize, places: &[usize], from: &[T], to: &mut [T], to_rows: usize) {
+    for l in 0..left {
+        let from = &from[l * places.len() * width..(l + 1) * places.len() * width];
+        let to = &mut to[l * to_rows * width..(l + 1) * to_rows * width];
+        if width == 1 {
+            for p in 0..places.len() {
+                to[places[p]] = from[p];
+            }
+        } else {
+            for p in 0..places.len() {
+                let at = places[p] * width;
+                to[at..at + width].copy_from_slice(&from[p * width..(p + 1) * width]);
+            }
+        }
+    }
+}
+
+/// The reverse: row `places[p]` of `from` becomes row `p` of the result.
+fn collect_rows<T: Copy>(left: usize, width: usize, places: &[usize], from: &[T], from_rows: usize) -> Vec<T> {
+    let mut to = Vec::with_capacity(left * places.len() * width);
+    for l in 0..left {
+        let from = &from[l * from_rows * width..(l + 1) * from_rows * width];
+        if width == 1 {
+            for &p in places {
+                to.push(from[p]);
+            }
+        } else {
+            for &p in places {
+                to.extend_from_slice(&from[p * width..(p + 1) * width]);
+            }
+        }
+    }
+    to
+}
+
+/// The key with one charge in place of the two at `axis` and after it.
+fn fused_key(key: &[i64], axis: usize, q: i64) -> BlockKey {
+    let mut fused = Vec::with_capacity(key.len() - 1);
+    fused.extend_from_slice(&key[..axis]);
+    fused.push(q);
+    fused.extend_from_slice(&key[axis + 2..]);
+    fused
+}
+
+/// Fuses the legs at `axis_a` and `axis_b` into one with this label and direction, at the smaller of the two places. The
+/// states of the leg that comes first are the slower ones.
+pub fn fuse_indices<T: Scalar>(
+    t: &SymmetricTensor<T>,
+    axis_a: usize,
+    axis_b: usize,
+    fused_label: &str,
+    fused_flow: Flow,
+) -> Result<SymmetricTensor<T>, TnError> {
+    let ndim = t.ndim();
+    if axis_a == axis_b || axis_a >= ndim || axis_b >= ndim {
+        return Err(TnError::InvalidAxes { axes: vec![axis_a, axis_b], ndim });
+    }
+    gate_fermionic(t.indices(), "fuse_indices on fermionic symmetries requires Koszul signs (M21)")?;
+    let (axis, other) = (axis_a.min(axis_b), axis_a.max(axis_b));
+    let mut order: Vec<usize> = (0..ndim).collect();
+    order.remove(other);
+    order.insert(axis + 1, other);
+
+    let (a, b) = (&t.indices()[axis], &t.indices()[other]);
+    let charges = fused_charges(a, b, fused_flow);
+    let info = FuseInfo { parents: vec![a.clone(), b.clone()], fused_flow: Some(fused_flow) };
+    let fused =
+        TensorIndex::from_charges(a.symmetry().clone(), &charges, fused_flow, fused_label)?.with_fuse_info(info);
+    let pairing = Pairing::new(a, b, &fused);
+
+    let mut indices: Vec<TensorIndex> = Vec::with_capacity(ndim - 1);
+    for i in 0..ndim {
+        if i == axis {
+            indices.push(fused.clone());
+        } else if i != axis + 1 {
+            indices.push(t.indices()[order[i]].clone());
+        }
+    }
+
+    let shapes = valid_blocks(&indices);
+    let mut data: Vec<Vec<T>> = shapes.iter().map(|entry| vec![T::zero(); product(&entry.1)]).collect();
+    let symmetry = a.symmetry();
+    for (key, block) in t.block_list() {
+        if block.is_empty() {
+            continue;
+        }
+        let key: BlockKey = order.iter().map(|&i| key[i]).collect();
+        let both = symmetry.fuse(symmetry.flow_charge(a.flow(), key[axis]), symmetry.flow_charge(b.flow(), key[axis + 1]));
+        let q = symmetry.canonicalize(symmetry.flow_charge(fused_flow, both));
+        let target = fused_key(&key, axis, q);
+        let at = shapes.binary_search_by(|entry| entry.0.cmp(&target)).expect("fusing keeps the net charge");
+        let block = block.permute(&order)?.contiguous();
+        let from = block.contiguous_slice().expect("contiguous() is canonical");
+        let (left, width) = (product(&block.shape()[..axis]), product(&block.shape()[axis + 2..]));
+        let places = pairing.of_sectors(sector_of(a, key[axis]), sector_of(b, key[axis + 1]));
+        spread_rows(left, width, &places, from, &mut data[at], shapes[at].1[axis]);
+    }
+    let mut blocks = Vec::with_capacity(shapes.len());
+    for ((key, shape), elements) in shapes.into_iter().zip(data) {
+        blocks.push((key, Tensor::from_vec(elements, &shape)?));
+    }
+    Ok(SymmetricTensor::from_sorted(blocks, indices))
+}
+
+/// Splits a leg that `fuse_indices` made into its parents, which take its place.
+pub fn split_index<T: Scalar>(t: &SymmetricTensor<T>, axis: usize) -> Result<SymmetricTensor<T>, TnError> {
+    let ndim = t.ndim();
+    if axis >= ndim {
+        return Err(TnError::InvalidAxes { axes: vec![axis], ndim });
+    }
+    gate_fermionic(t.indices(), "split_index on fermionic symmetries requires Koszul signs (M21)")?;
+    let fused = &t.indices()[axis];
+    let Some(info) = fused.fuse_info() else {
+        return refuse(format!("leg at axis {axis} was not created by fuse_indices"));
+    };
+    if info.parents.len() != 2 {
+        return refuse("fuse_info must record exactly two parents".to_string());
+    }
+    let (a, b) = (&info.parents[0], &info.parents[1]);
+    let flow = info.fused_flow.unwrap_or(fused.flow());
+    if fused.charges() != fused_charges(a, b, flow) {
+        return refuse(
+            "fused leg's dense charges do not match its parents; cannot split \
+             (was the leg reordered after fusion?)"
+                .to_string(),
+        );
+    }
+    let mut indices: Vec<TensorIndex> = t.indices()[..axis].to_vec();
+    indices.push(a.clone());
+    indices.push(b.clone());
+    indices.extend_from_slice(&t.indices()[axis + 1..]);
+    if fused.flow() != flow {
+        return split_flipped(t, indices);
+    }
+
+    let pairing = Pairing::new(a, b, fused);
+    let symmetry = a.symmetry();
+    let mut blocks = Vec::new();
+    for (key, shape) in valid_blocks(&indices) {
+        let both = symmetry.fuse(symmetry.flow_charge(a.flow(), key[axis]), symmetry.flow_charge(b.flow(), key[axis + 1]));
+        let q = symmetry.canonicalize(symmetry.flow_charge(flow, both));
+        let block = match t.block(&fused_key(&key, axis, q)) {
+            None => Tensor::zeros(&shape),
+            Some(whole) => {
+                let whole = whole.contiguous();
+                let from = whole.contiguous_slice().expect("contiguous() is canonical");
+                let (left, width) = (product(&shape[..axis]), product(&shape[axis + 2..]));
+                let places = pairing.of_sectors(sector_of(a, key[axis]), sector_of(b, key[axis + 1]));
+                Tensor::from_vec(collect_rows(left, width, &places, from, whole.shape()[axis]), &shape)?
+            }
+        };
+        blocks.push((key, block));
+    }
+    Ok(SymmetricTensor::from_sorted(blocks, indices))
+}
+
+/// Splits a leg whose direction was flipped after the fusion.
+///
+/// The parents keep the directions that they had, as in the Rust crate and in tenax, so the blocks may no longer conserve
+/// the charge. If not, that is an error. Going through the dense tensor finds that out.
+fn split_flipped<T: Scalar>(t: &SymmetricTensor<T>, indices: Vec<TensorIndex>) -> Result<SymmetricTensor<T>, TnError> {
+    let shape: Vec<usize> = indices.iter().map(|i| i.dim()).collect();
+    let tolerance = 1e-12 * (1.0 + t.max_abs());
+    SymmetricTensor::from_dense(&t.todense().reshape(&shape)?, indices, tolerance)
+}
+
+#[cfg(test)]
+mod tests;

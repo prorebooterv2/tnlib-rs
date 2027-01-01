@@ -1,0 +1,76 @@
+//! Contractions of a network whose bonds have numbers.
+
+use crate::labeled::{LabeledTensor, contract};
+use crate::refuse;
+use tn_core::{GemmScalar, Tensor, TnError};
+
+/// Contracts a network. `connects` has a list for each tensor, with a number for each axis.
+///
+/// A positive number is a bond, and has to occur on two tensors. The negative ones are the open legs, and have to be
+/// -1, -2, and so on without a gap. The result has them in this order.
+pub fn ncon<T: GemmScalar>(tensors: &[&Tensor<T>], connects: &[&[i64]]) -> Result<Tensor<T>, TnError> {
+    if tensors.len() != connects.len() {
+        return refuse(format!("{} tensors but {} connect lists", tensors.len(), connects.len()));
+    }
+    let mut bonds: Vec<(i64, usize)> = Vec::new();
+    let mut open: Vec<i64> = Vec::new();
+    for i in 0..tensors.len() {
+        if connects[i].len() != tensors[i].ndim() {
+            return refuse(format!(
+                "connect list of length {} for rank-{} tensor",
+                connects[i].len(),
+                tensors[i].ndim()
+            ));
+        }
+        count_ids(connects[i], &mut bonds, &mut open)?;
+    }
+    for &(id, count) in &bonds {
+        if count != 2 {
+            return refuse(format!("bond {id} appears {count} times (must be exactly 2)"));
+        }
+    }
+    let k = open.len() as i64;
+    for want in 1..=k {
+        if !open.contains(&-want) {
+            return refuse(format!("open legs must be exactly -1..-{k}; missing -{want}"));
+        }
+    }
+
+    let mut labeled = Vec::with_capacity(tensors.len());
+    for i in 0..tensors.len() {
+        let labels = connects[i].iter().map(|id| id.to_string()).collect();
+        labeled.push(LabeledTensor::with_labels(tensors[i].clone(), labels)?);
+    }
+    let ops: Vec<&LabeledTensor<T>> = labeled.iter().collect();
+    let output: Vec<String> = (1..=k).map(|i| (-i).to_string()).collect();
+    let output: Vec<&str> = output.iter().map(|l| l.as_str()).collect();
+    Ok(contract(&ops, Some(&output))?.into_tensor())
+}
+
+/// Adds one tensor's numbers to the counts of bonds and to the list of open legs.
+fn count_ids(ids: &[i64], bonds: &mut Vec<(i64, usize)>, open: &mut Vec<i64>) -> Result<(), TnError> {
+    for i in 0..ids.len() {
+        let id = ids[i];
+        if id == 0 {
+            return refuse("ncon ids must be nonzero".to_string());
+        }
+        if id < 0 {
+            if open.contains(&id) {
+                return refuse(format!("open leg {id} repeated"));
+            }
+            open.push(id);
+            continue;
+        }
+        if ids[..i].contains(&id) {
+            return refuse(format!("bond {id} repeated on one tensor (partial traces unsupported)"));
+        }
+        match bonds.iter().position(|bond| bond.0 == id) {
+            Some(at) => bonds[at].1 += 1,
+            None => bonds.push((id, 1)),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

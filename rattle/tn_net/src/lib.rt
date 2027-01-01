@@ -1,0 +1,17 @@
+//! An experimental, unproved Rattle version of the Rust crate `tn-net`: tensors with labels, `ncon` and network files.
+//!
+//! The crate is in the Rust dialect, so a bad index, an overflow or a false `assert!` stops the program.
+
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+pub mod labeled;
+pub use labeled::{LabeledTensor, contract};
+pub mod ncon;
+pub use ncon::ncon;
+pub mod netfile;
+pub use netfile::{NetSpec, NetworkBlueprint, parse_netfile};
+
+fn refuse<A>(why: String) -> Result<A, tn_core::TnError> {
+    Err(tn_core::TnError::Parse(why))
+}

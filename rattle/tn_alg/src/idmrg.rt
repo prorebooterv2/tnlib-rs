@@ -1,0 +1,417 @@
+//! The ground state of an infinite chain by DMRG, with two sites in the middle that are optimized and then moved into the
+//! environments on both sides. It follows tenax's `algorithms/idmrg.py`.
+//!
+//! 1. The bonds grow to their largest dimension, while the environments take in the sites.
+//! 2. The environments are replaced by those of half-infinite chains of the sites that were found. Each state of the
+//!    operator's bond gives one linear equation, and one that leads to itself needs GMRES.
+//! 3. More steps follow until the energy per site is stable. That is half of what two more sites add to the total energy.
+//!
+//! The operator's site has the legs (left, out, in, right), as in `mpo`. Its bond has a state that says that no term has
+//! started, and one that says that all are over. `detect_channels` finds them, so any order of the states works.
+
+use crate::chain::TwoSites;
+use crate::mpo::{absorb_left, absorb_right};
+use crate::ops::{id2, sm, sp, sz};
+use crate::tools::{Cut, cut, elements, identity, normalized, number, refuse, scale_axis, truncation, unit_spectrum};
+use tn_core::random::RandomScalar;
+use tn_core::{Tensor, TnError, tensordot};
+use tn_linalg::{LinalgScalar, LinearOp, gmres, lanczos_ground};
+
+/// The site of Σ Jz·SzSz + (Jxy/2)(S⁺S⁻ + S⁻S⁺) + hz·Sz, with shape (5, 2, 2, 5). A term starts from state 4, and ends in
+/// state 0.
+pub fn bulk_w_heisenberg(jz: f64, jxy: f64, hz: f64) -> Tensor<f64> {
+    let mut w = Tensor::zeros(&[5, 2, 2, 5]);
+    let blocks = [
+        (0, 0, id2(), 1.0),
+        (1, 0, sp(), 1.0),
+        (2, 0, sm(), 1.0),
+        (3, 0, sz(), 1.0),
+        (4, 0, sz(), hz),
+        (4, 1, sm(), jxy / 2.0),
+        (4, 2, sp(), jxy / 2.0),
+        (4, 3, sz(), jz),
+        (4, 4, id2(), 1.0),
+    ];
+    for (left, right, op, c) in &blocks {
+        for out in 0..2 {
+            for input in 0..2 {
+                let x = c * op.get(&[out, input]).expect("in range");
+                w.set(&[*left, out, input, *right], x).expect("in range");
+            }
+        }
+    }
+    w
+}
+
+/// The operator between two states of the bond.
+fn block<T: LinalgScalar>(w: &Tensor<T>, left: usize, right: usize) -> Tensor<T> {
+    let (d, n) = (w.shape()[1], w.shape()[3]);
+    let w = w.contiguous();
+    let from = elements(&w);
+    let data = (0..d * d).map(|i| from[(left * d * d + i) * n + right]).collect();
+    Tensor::from_vec(data, &[d, d]).expect("the length is the shape's")
+}
+
+fn is_zero<T: LinalgScalar>(op: &Tensor<T>) -> bool {
+    T::widen(op.norm()) < 1e-14
+}
+
+fn is_identity<T: LinalgScalar>(op: &Tensor<T>) -> bool {
+    T::widen((op - &identity(op.shape()[0])).norm()) < 1e-12
+}
+
+/// The state of the bond in which no term has started, and the one in which all are over.
+///
+/// Both have the identity to themselves. No other state leads to the first, and the second leads to no other.
+pub fn detect_channels<T: LinalgScalar>(w: &Tensor<T>) -> Result<(usize, usize), TnError> {
+    let shape = w.shape();
+    if shape.len() != 4 || shape[3] != shape[0] || shape[1] != shape[2] {
+        return refuse("bulk W must have shape (Dw, d, d, Dw)");
+    }
+    let n = shape[0];
+    if n < 2 {
+        return refuse("bulk W needs at least 2 channels");
+    }
+    let (mut start, mut done) = (None, None);
+    for k in 0..n {
+        if !is_identity(&block(w, k, k)) {
+            continue;
+        }
+        let nothing_leads_here = (0..n).all(|j| j == k || is_zero(&block(w, j, k)));
+        let leads_nowhere = (0..n).all(|j| j == k || is_zero(&block(w, k, j)));
+        if nothing_leads_here && !leads_nowhere {
+            if start.is_some() {
+                return refuse("ambiguous start channel in bulk W");
+            }
+            start = Some(k);
+        }
+        if leads_nowhere && !nothing_leads_here {
+            if done.is_some() {
+                return refuse("ambiguous done channel in bulk W");
+            }
+            done = Some(k);
+        }
+    }
+    match (start, done) {
+        (Some(start), Some(done)) => Ok((start, done)),
+        _ => refuse("bulk W lacks identifiable start/done channels (not a triangular FSM MPO)"),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Side {
+    Left,
+    Right,
+}
+
+/// Takes one more site into a matrix (bra, ket) on one side of it, with an operator on the site's physical leg.
+fn transfer<T: LinalgScalar>(
+    site: &Tensor<T>,
+    op: &Tensor<T>,
+    x: &Tensor<T>,
+    side: Side,
+) -> Result<Tensor<T>, TnError> {
+    match side {
+        Side::Left => {
+            let half = tensordot(x, &site.conj(), &[0], &[0])?; // (k, out, b')
+            let half = tensordot(&half, op, &[1], &[0])?; // (k, b', in)
+            tensordot(&half, site, &[0, 2], &[0, 1]) // (b', k')
+        }
+        Side::Right => {
+            let half = tensordot(&site.conj(), x, &[2], &[0])?; // (b, out, k')
+            let half = tensordot(&half, op, &[1], &[0])?; // (b, k', in)
+            tensordot(&half, site, &[1, 2], &[2, 1]) // (b, k)
+        }
+    }
+}
+
+/// `x` minus its transfer through a site.
+struct OneMinusTransfer<'a, T> {
+    site: &'a Tensor<T>,
+    op: &'a Tensor<T>,
+    side: Side,
+}
+
+impl<'a, T: LinalgScalar> LinearOp<T> for OneMinusTransfer<'a, T> {
+    type V = Tensor<T>;
+
+    fn matvec(&self, x: &Tensor<T>) -> Tensor<T> {
+        x - &transfer(self.site, self.op, x, self.side).expect("the site's bonds have the same dimension")
+    }
+}
+
+/// The environment (bra, operator, ket) of a half-infinite chain of copies of `site`.
+///
+/// Each state of the operator's bond has a matrix. On the left, that of the start is the identity. That of the end grows
+/// with the chain, by the energy per site, and is left out. The others are the sums of what leads to them. On the right,
+/// the start and the end change places.
+fn solve_environment<T: LinalgScalar>(
+    site: &Tensor<T>,
+    w: &Tensor<T>,
+    side: Side,
+    tol: f64,
+) -> Result<Tensor<T>, TnError> {
+    let (start, done) = detect_channels(w)?;
+    let n = w.shape()[0];
+    let chi = site.shape()[if side == Side::Left { 2 } else { 0 }];
+    let (known, growing) = if side == Side::Left { (start, done) } else { (done, start) };
+    // The operator by which state `j` leads to state `k`, away from the end of the chain.
+    let step = |j: usize, k: usize| if side == Side::Left { block(w, j, k) } else { block(w, k, j) };
+
+    let mut found: Vec<Option<Tensor<T>>> = vec![None; n];
+    found[known] = Some(identity(chi));
+    found[growing] = Some(Tensor::zeros(&[chi, chi]));
+    while found.iter().any(|x| x.is_none()) {
+        let mut has_progress = false;
+        for k in 0..n {
+            if found[k].is_some() {
+                continue;
+            }
+            let Some(sum) = sum_of_steps(site, side, &found, k, &step)? else {
+                continue;
+            };
+            let to_itself = step(k, k);
+            found[k] = Some(if is_zero(&to_itself) {
+                sum
+            } else {
+                gmres(&OneMinusTransfer { site, op: &to_itself, side }, &sum, None, 30, 40, tol)?
+            });
+            has_progress = true;
+        }
+        if !has_progress {
+            return refuse("MPO channel graph is not triangularly solvable (cyclic dependencies)");
+        }
+    }
+
+    let mut data = vec![T::zero(); chi * n * chi];
+    for (k, x) in found.iter().enumerate() {
+        let x = x.as_ref().expect("the loop above ends when all are found").contiguous();
+        for (b, row) in elements(&x).chunks(chi.max(1)).enumerate() {
+            data[(b * n + k) * chi..(b * n + k + 1) * chi].copy_from_slice(row);
+        }
+    }
+    Tensor::from_vec(data, &[chi, n, chi])
+}
+
+/// What all other states that lead to `k` give, or `None` if one of them isn't found yet.
+fn sum_of_steps<T: LinalgScalar>(
+    site: &Tensor<T>,
+    side: Side,
+    found: &[Option<Tensor<T>>],
+    k: usize,
+    step: &impl Fn(usize, usize) -> Tensor<T>,
+) -> Result<Option<Tensor<T>>, TnError> {
+    let chi = site.shape()[if side == Side::Left { 2 } else { 0 }];
+    let mut sum = Tensor::zeros(&[chi, chi]);
+    for j in 0..found.len() {
+        if j == k {
+            continue;
+        }
+        let op = step(j, k);
+        if is_zero(&op) {
+            continue;
+        }
+        let Some(x) = &found[j] else {
+            return Ok(None);
+        };
+        sum = &sum + &transfer(site, &op, x, side)?;
+    }
+    Ok(Some(sum))
+}
+
+/// The environment on the left of an infinite chain of `a_l`, of shape (χ, d, χ) with orthonormal columns. The state in
+/// which all terms are over, whose matrix would grow without end, has zeros.
+pub fn solve_left_env<T: LinalgScalar>(a_l: &Tensor<T>, w: &Tensor<T>, tol: f64) -> Result<Tensor<T>, TnError> {
+    solve_environment(a_l, w, Side::Left, tol)
+}
+
+/// The environment on the right of an infinite chain of `a_r`, of shape (χ, d, χ) with orthonormal rows. The state in which
+/// no term has started has zeros.
+pub fn solve_right_env<T: LinalgScalar>(a_r: &Tensor<T>, w: &Tensor<T>, tol: f64) -> Result<Tensor<T>, TnError> {
+    solve_environment(a_r, w, Side::Right, tol)
+}
+
+#[derive(Debug, Clone)]
+pub struct IdmrgConfig {
+    /// The largest dimension of a bond.
+    pub max_bond_dim: usize,
+    /// The most steps after the environments are replaced.
+    pub max_sweeps: usize,
+    /// The run stops once the energy per site changes by less than this.
+    pub convergence_tol: f64,
+    pub lanczos_max_iter: usize,
+    pub lanczos_tol: f64,
+    /// How exact the environments of half-infinite chains are.
+    pub gmres_tol: f64,
+}
+
+impl Default for IdmrgConfig {
+    fn default() -> Self {
+        IdmrgConfig {
+            max_bond_dim: 32,
+            max_sweeps: 200,
+            convergence_tol: 1e-8,
+            lanczos_max_iter: 60,
+            lanczos_tol: 1e-12,
+            gmres_tol: 1e-12,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct IdmrgResult<T> {
+    pub energy_per_site: f64,
+    /// Half of what each step added to the total energy.
+    pub energies_per_step: Vec<f64>,
+    pub converged: bool,
+    /// (χ, d, χ), with orthonormal columns.
+    pub a_l: Tensor<T>,
+    /// (χ, d, χ), with orthonormal rows.
+    pub a_r: Tensor<T>,
+    /// The singular values between the two, whose squares add up to 1.
+    pub s_center: Vec<f64>,
+}
+
+/// The two sites in the middle, with the singular values between them.
+struct Cell<T> {
+    a_l: Tensor<T>,
+    s: Vec<f64>,
+    a_r: Tensor<T>,
+}
+
+impl<T: LinalgScalar> Cell<T> {
+    /// Both sites as one tensor (l, p1, p2, r), with norm 1.
+    fn theta(&self) -> Result<Tensor<T>, TnError> {
+        Ok(normalized(&tensordot(&scale_axis(&self.a_l, 2, &self.s), &self.a_r, &[2], &[0])?))
+    }
+}
+
+/// The middle of the chain and the environments on both sides.
+struct Middle<'a, T> {
+    w: &'a Tensor<T>,
+    cfg: &'a IdmrgConfig,
+    left: Tensor<T>,
+    right: Tensor<T>,
+}
+
+impl<'a, T: LinalgScalar> Middle<'a, T> {
+    /// Replaces the two sites by the ground state of their effective Hamiltonian. Also gives its energy.
+    fn optimize(&self, theta: &Tensor<T>) -> Result<(f64, Cell<T>), TnError> {
+        let op = TwoSites { left: &self.left, w1: self.w, w2: self.w, right: &self.right };
+        let found = lanczos_ground(&op, theta, self.cfg.lanczos_max_iter, self.cfg.lanczos_tol)?;
+        let Cut { left, values, right, .. } = cut(&found.eigenvector, &truncation(self.cfg.max_bond_dim, None))?;
+        Ok((found.eigenvalue, Cell { a_l: left, s: unit_spectrum(&values), a_r: right }))
+    }
+
+    fn absorb(&mut self, cell: &Cell<T>) -> Result<(), TnError> {
+        self.left = absorb_left(&self.left, &cell.a_l, self.w)?;
+        self.right = absorb_right(&self.right, &cell.a_r, self.w)?;
+        Ok(())
+    }
+}
+
+/// The matrix of an environment with nothing in it, for bonds of dimension 1.
+fn empty_environment<T: LinalgScalar>(n: usize, state: usize) -> Result<Tensor<T>, TnError> {
+    let mut e = Tensor::zeros(&[1, n, 1]);
+    e.set(&[0, state, 0], T::one())?;
+    Ok(e)
+}
+
+/// A first guess of shape (χ, d, d, χ) and norm 1: the last tensor if it has that shape, or else what fits of it, with
+/// random numbers of size 1e-3 added. The first one is only random.
+fn first_guess<T: LinalgScalar + RandomScalar>(
+    last: Option<&Tensor<T>>,
+    chi: usize,
+    d: usize,
+    seed: u64,
+) -> Result<Tensor<T>, TnError> {
+    let shape = [chi, d, d, chi];
+    let Some(last) = last else {
+        return Ok(normalized(&Tensor::rand_normal(&shape, seed)));
+    };
+    if last.shape() == &shape {
+        return Ok(normalized(last));
+    }
+    let noise = Tensor::<T>::rand_normal(&shape, seed).scale(number(1e-3));
+    let mut data: Vec<T> = noise.iter_logical().collect();
+    let last = last.contiguous();
+    let columns = last.shape()[3];
+    let kept = columns.min(chi);
+    if columns > 0 {
+        for (i, row) in elements(&last).chunks(columns).take(chi * d * d).enumerate() {
+            for (x, &more) in data[i * chi..i * chi + kept].iter_mut().zip(row.iter()) {
+                *x = more + *x;
+            }
+        }
+    }
+    Ok(normalized(&Tensor::from_vec(data, &shape)?))
+}
+
+fn mean(a: f64, b: f64) -> f64 {
+    0.5 * (a + b)
+}
+
+pub struct Idmrg;
+
+impl Idmrg {
+    /// The ground state of the infinite chain whose operator has copies of `w`, of shape (Dw, d, d, Dw).
+    pub fn run<T: LinalgScalar + RandomScalar>(w: &Tensor<T>, cfg: &IdmrgConfig) -> Result<IdmrgResult<T>, TnError> {
+        let (start, done) = detect_channels(w)?;
+        let (n, d) = (w.shape()[0], w.shape()[1]);
+        let mut middle = Middle { w, cfg, left: empty_environment(n, start)?, right: empty_environment(n, done)? };
+
+        let mut chi = 1;
+        let mut last: Option<Tensor<T>> = None;
+        let mut seed = 1;
+        loop {
+            let guess = first_guess(last.as_ref(), chi, d, seed)?;
+            seed += 1;
+            let (_, cell) = middle.optimize(&guess)?;
+            middle.absorb(&cell)?;
+            last = Some(cell.theta()?);
+            let grown = cell.s.len();
+            // With one state per site, the bonds can't grow.
+            let is_over = grown >= cfg.max_bond_dim || grown <= chi;
+            chi = grown;
+            if is_over {
+                break;
+            }
+        }
+
+        // Once more, so that both sites have the shape (χ, d, χ).
+        let (_, mut cell) = middle.optimize(&first_guess(last.as_ref(), chi, d, seed)?)?;
+        middle.left = solve_left_env(&cell.a_l, w, cfg.gmres_tol)?;
+        middle.right = solve_right_env(&cell.a_r, w, cfg.gmres_tol)?;
+
+        // The steps end in a cycle of two, since the two bonds of the cell have slightly different energies if χ is finite.
+        // So the energy per site is the mean of the last two, and has to be stable.
+        let mut energies: Vec<f64> = Vec::new();
+        let mut last_total: Option<f64> = None;
+        let mut converged = false;
+        for _ in 0..cfg.max_sweeps {
+            let (total, next) = middle.optimize(&cell.theta()?)?;
+            cell = next;
+            middle.absorb(&cell)?;
+            if let Some(last_total) = last_total {
+                energies.push((total - last_total) / 2.0);
+            }
+            last_total = Some(total);
+            if let [.., a, b, c] = energies.as_slice() {
+                if (mean(*b, *c) - mean(*a, *b)).abs() < cfg.convergence_tol {
+                    converged = true;
+                    break;
+                }
+            }
+        }
+        let energy_per_site = match energies.as_slice() {
+            [] => 0.0,
+            [only] => *only,
+            [.., a, b] => mean(*a, *b),
+        };
+        let Cell { a_l, s, a_r } = cell;
+        Ok(IdmrgResult { energy_per_site, energies_per_step: energies, converged, a_l, a_r, s_center: s })
+    }
+}
+
+#[cfg(test)]
+mod tests;

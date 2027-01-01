@@ -1,0 +1,13 @@
+[package]
+name = "runs"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# This isn't a member of the repository's workspace.
+[workspace]
+
+[dependencies]
+num-complex = "0.4"
+tn-alg = { path = "../../crates/tn-alg" }
+tn-core = { path = "../../crates/tn-core" }

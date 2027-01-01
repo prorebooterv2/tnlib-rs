@@ -1,0 +1,16 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "blocks",
+    o3 = True,
+    proved = False,
+    whole_program = True,
+    deps = [
+        "//num_complex",
+        "//tn_core",
+        "//tn_linalg",
+        "//tn_net",
+        "//tn_sym",
+        "@rattle//library/std",
+    ],
+)

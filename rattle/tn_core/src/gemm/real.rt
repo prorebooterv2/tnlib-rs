@@ -1,0 +1,248 @@
+//! Packing and the microkernel for `f32` and `f64`: 4 rows by 3 vectors, in 12 accumulators.
+//!
+//! This is plain Rattle, so nothing is checked at run time.
+
+#![dialect(Rattle)]
+
+macro_rules! real {
+    ($($name:ident: $T:ident $lanes:literal;)*) => {$(
+        pub mod $name {
+            use crate::gemm::KC;
+            use std::simd::StdFloat;
+            use std::simd::prelude::*;
+
+            /// Rows of A in a packed block, which stays in the L2 cache.
+            const MC: usize = 96;
+            /// Columns of B in a packed block, a multiple of `NR`.
+            const NC: usize = 2040;
+
+            const LANES: usize = $lanes;
+            /// Rows of a tile, and of a strip of packed A.
+            const MR: usize = 4;
+            /// Columns of a tile, and of a strip of packed B.
+            const NR: usize = 3 * $lanes;
+            const STEP: usize = 3;
+
+            /// One number of each row of a strip.
+            type Column = Simd<$T, 4>;
+            type Vector = Simd<$T, $lanes>;
+
+            blocked!($T, Column, Vector, 0.0);
+
+            /// Multiplies a strip of A by a strip of B, and adds the tile to `c`, or stores it there if `is_first`.
+            ///
+            /// For each step of `kc`, `a` has a number for each row, and `b` has `STEP` vectors. Row `r` of the tile
+            /// starts at `c[r * stride]`.
+            #[inline(never)]
+            fn kernel(kc: usize, a: &[Column], b: &[Vector], is_first: bool, c: &mut [$T], stride: usize) {
+                let zero = Vector::splat(0.0);
+                let (mut c00, mut c01, mut c02) = (zero, zero, zero);
+                let (mut c10, mut c11, mut c12) = (zero, zero, zero);
+                let (mut c20, mut c21, mut c22) = (zero, zero, zero);
+                let (mut c30, mut c31, mut c32) = (zero, zero, zero);
+
+                let mut p = 0;
+                while p < kc {
+                    let x = a[p].as_array();
+                    let (b0, b1, b2) = (b[STEP * p], b[STEP * p + 1], b[STEP * p + 2]);
+
+                    let x0 = Vector::splat(x[0]);
+                    c00 = x0.mul_add(b0, c00);
+                    c01 = x0.mul_add(b1, c01);
+                    c02 = x0.mul_add(b2, c02);
+
+                    let x1 = Vector::splat(x[1]);
+                    c10 = x1.mul_add(b0, c10);
+                    c11 = x1.mul_add(b1, c11);
+                    c12 = x1.mul_add(b2, c12);
+
+                    let x2 = Vector::splat(x[2]);
+                    c20 = x2.mul_add(b0, c20);
+                    c21 = x2.mul_add(b1, c21);
+                    c22 = x2.mul_add(b2, c22);
+
+                    let x3 = Vector::splat(x[3]);
+                    c30 = x3.mul_add(b0, c30);
+                    c31 = x3.mul_add(b1, c31);
+                    c32 = x3.mul_add(b2, c32);
+
+                    p += 1;
+                }
+
+                if is_first {
+                    put_row(c, 0, c00, c01, c02);
+                    put_row(c, stride, c10, c11, c12);
+                    put_row(c, 2 * stride, c20, c21, c22);
+                    put_row(c, 3 * stride, c30, c31, c32);
+                } else {
+                    add_row(c, 0, c00, c01, c02);
+                    add_row(c, stride, c10, c11, c12);
+                    add_row(c, 2 * stride, c20, c21, c22);
+                    add_row(c, 3 * stride, c30, c31, c32);
+                }
+            }
+
+            #[inline(always)]
+            fn partial_kernel(kc: usize, a: &[Column], b: &[Vector], columns: usize, tile: &mut [$T]) {
+                if columns <= 2 * LANES {
+                    narrow_kernel(kc, a, b, tile);
+                } else {
+                    kernel(kc, a, b, true, tile, NR);
+                }
+            }
+
+            /// Stores the first two vectors of each row of a tile whose stride is `NR`.
+            #[inline(never)]
+            fn narrow_kernel(kc: usize, a: &[Column], b: &[Vector], tile: &mut [$T]) {
+                let zero = Vector::splat(0.0);
+                let (mut c00, mut c01, mut c10, mut c11) = (zero, zero, zero, zero);
+                let (mut c20, mut c21, mut c30, mut c31) = (zero, zero, zero, zero);
+
+                let mut p = 0;
+                while p < kc {
+                    let x = a[p].as_array();
+                    let (b0, b1) = (b[STEP * p], b[STEP * p + 1]);
+                    let x0 = Vector::splat(x[0]);
+                    c00 = x0.mul_add(b0, c00);
+                    c01 = x0.mul_add(b1, c01);
+                    let x1 = Vector::splat(x[1]);
+                    c10 = x1.mul_add(b0, c10);
+                    c11 = x1.mul_add(b1, c11);
+                    let x2 = Vector::splat(x[2]);
+                    c20 = x2.mul_add(b0, c20);
+                    c21 = x2.mul_add(b1, c21);
+                    let x3 = Vector::splat(x[3]);
+                    c30 = x3.mul_add(b0, c30);
+                    c31 = x3.mul_add(b1, c31);
+                    p += 1;
+                }
+
+                put_row(tile, 0, c00, c01, zero);
+                put_row(tile, NR, c10, c11, zero);
+                put_row(tile, 2 * NR, c20, c21, zero);
+                put_row(tile, 3 * NR, c30, c31, zero);
+            }
+
+            #[inline(always)]
+            fn put_row(c: &mut [$T], start: usize, x0: Vector, x1: Vector, x2: Vector) {
+                let row = &mut c[start..start + NR];
+                x0.copy_to_slice(&mut row[0..LANES]);
+                x1.copy_to_slice(&mut row[LANES..2 * LANES]);
+                x2.copy_to_slice(&mut row[2 * LANES..3 * LANES]);
+            }
+
+            #[inline(always)]
+            fn add_row(c: &mut [$T], start: usize, x0: Vector, x1: Vector, x2: Vector) {
+                let row = &c[start..start + NR];
+                let y0 = Vector::from_slice(&row[0..LANES]);
+                let y1 = Vector::from_slice(&row[LANES..2 * LANES]);
+                let y2 = Vector::from_slice(&row[2 * LANES..3 * LANES]);
+                put_row(c, start, y0 + x0, y1 + x1, y2 + x2);
+            }
+
+            /// Packs `mc` rows of `kc` numbers. Row `i` starts at `a[i * stride]`. Missing rows are zeros.
+            #[inline(never)]
+            fn pack_a(mc: usize, kc: usize, a: &[$T], stride: usize, to: &mut [Column]) {
+                let mut i = 0;
+                while i < mc {
+                    let strip = &mut to[i / MR * kc..(i / MR + 1) * kc];
+                    if i + MR <= mc {
+                        pack_a_strip(kc, &a[i * stride..(i + 3) * stride + kc], stride, strip);
+                    } else {
+                        pack_a_rest(mc - i, kc, &a[i * stride..(mc - 1) * stride + kc], stride, strip);
+                    }
+                    i += MR;
+                }
+            }
+
+            /// Transposes 4 rows, in blocks of 4 columns.
+            #[inline(never)]
+            fn pack_a_strip(kc: usize, a: &[$T], stride: usize, to: &mut [Column]) {
+                let mut p = 0;
+                while p + 4 <= kc {
+                    let r0 = Column::from_slice(&a[p..p + 4]);
+                    let r1 = Column::from_slice(&a[stride + p..stride + p + 4]);
+                    let r2 = Column::from_slice(&a[2 * stride + p..2 * stride + p + 4]);
+                    let r3 = Column::from_slice(&a[3 * stride + p..3 * stride + p + 4]);
+
+                    let even01 = simd_swizzle!(r0, r1, [0, 4, 2, 6]);
+                    let odd01 = simd_swizzle!(r0, r1, [1, 5, 3, 7]);
+                    let even23 = simd_swizzle!(r2, r3, [0, 4, 2, 6]);
+                    let odd23 = simd_swizzle!(r2, r3, [1, 5, 3, 7]);
+
+                    to[p] = simd_swizzle!(even01, even23, [0, 1, 4, 5]);
+                    to[p + 1] = simd_swizzle!(odd01, odd23, [0, 1, 4, 5]);
+                    to[p + 2] = simd_swizzle!(even01, even23, [2, 3, 6, 7]);
+                    to[p + 3] = simd_swizzle!(odd01, odd23, [2, 3, 6, 7]);
+                    p += 4;
+                }
+                while p < kc {
+                    to[p] = Column::from_array([a[p], a[stride + p], a[2 * stride + p], a[3 * stride + p]]);
+                    p += 1;
+                }
+            }
+
+            fn pack_a_rest(rows: usize, kc: usize, a: &[$T], stride: usize, to: &mut [Column]) {
+                let mut p = 0;
+                while p < kc {
+                    let mut column = [0.0; MR];
+                    let mut r = 0;
+                    while r < rows {
+                        column[r] = a[r * stride + p];
+                        r += 1;
+                    }
+                    to[p] = Column::from_array(column);
+                    p += 1;
+                }
+            }
+
+            /// Packs `kc` rows of `nc` numbers. Row `p` starts at `b[p * stride]`. Missing columns are zeros.
+            #[inline(never)]
+            fn pack_b(kc: usize, nc: usize, b: &[$T], stride: usize, to: &mut [Vector]) {
+                let mut j = 0;
+                while j < nc {
+                    let strip = &mut to[j / NR * STEP * kc..(j / NR + 1) * STEP * kc];
+                    if j + NR <= nc {
+                        pack_b_strip(kc, &b[j..(kc - 1) * stride + j + NR], stride, strip);
+                    } else {
+                        pack_b_rest(kc, nc - j, &b[j..(kc - 1) * stride + nc], stride, strip);
+                    }
+                    j += NR;
+                }
+            }
+
+            #[inline(never)]
+            fn pack_b_strip(kc: usize, b: &[$T], stride: usize, to: &mut [Vector]) {
+                let mut p = 0;
+                while p < kc {
+                    let row = &b[p * stride..p * stride + NR];
+                    to[STEP * p] = Vector::from_slice(&row[0..LANES]);
+                    to[STEP * p + 1] = Vector::from_slice(&row[LANES..2 * LANES]);
+                    to[STEP * p + 2] = Vector::from_slice(&row[2 * LANES..3 * LANES]);
+                    p += 1;
+                }
+            }
+
+            fn pack_b_rest(kc: usize, columns: usize, b: &[$T], stride: usize, to: &mut [Vector]) {
+                let zero = Vector::splat(0.0);
+                let mut p = 0;
+                while p < kc {
+                    let row = &b[p * stride..p * stride + columns];
+                    let mut v = 0;
+                    while v < STEP {
+                        let start = LANES * v;
+                        to[STEP * p + v] =
+                            if start < columns { Vector::load_or(&row[start..columns], zero) } else { zero };
+                        v += 1;
+                    }
+                    p += 1;
+                }
+            }
+        }
+    )*};
+}
+
+real! {
+    single: f32 8;
+    double: f64 4;
+}

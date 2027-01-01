@@ -1,0 +1,18 @@
+[package]
+name = "tn-sym"
+version.workspace = true
+description = "Abelian symmetries, quantum-number indices, and block-sparse symmetric tensors"
+rust-version.workspace = true
+keywords.workspace = true
+categories.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+tn-core = { workspace = true }
+num-complex = { workspace = true }
+tn-linalg = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }

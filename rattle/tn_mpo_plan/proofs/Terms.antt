@@ -1,0 +1,504 @@
+-- From the list of terms to its parts, and back.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.tn_mpo_plan.crate.proofs.Channels use at-least, at-most
+from Rattle.tn_mpo_plan.crate.proofs.Paths use
+    all_paths, each-append, each-map, middle, words_of, words_of-append
+from Rattle.tn_mpo_plan.specs use Fits, Inside, crossing, most_crossing, paths, word, words
+from Rattle.tn_mpo_plan.specs.Routes use
+    Assigned, Each, IsBelow, IsPair, all_steps_of, idle, pairs, passes, singles, spans_of, steps_of,
+    term_of
+from Rattle.tn_mpo_plan.types use First, Op, Route, Second, Span, Step, Term
+from native.Bool use leb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, Perm, Permᴰ, [], map, ◌++◌, ◌∷◌
+use std.List.Perm
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+one_or_two : (span : Span) → (ltb span.first span.last ≡ true) ⊎ (ltb span.first span.last ≡ false)
+one_or_two span = go (ltb span.first span.last) refl
+  where
+    go : (test : Bool)
+        → ltb span.first span.last ≡ test
+        → (ltb span.first span.last ≡ true) ⊎ (ltb span.first span.last ≡ false)
+    go true is = inl is
+    go false is = inr is
+
+-- ---- What each term satisfies
+
+-- A term's number leads to its sites.
+abbrev pub Found : (from : ℕ) → List Span → Term → Type 0
+Found from spans term = (at : ℕ) × (term.index ≡ from + at) × (get_elem? spans at ≡ some term.span)
+
+deeper : (from : ℕ) (span : Span) (rest : List Span) (term : Term)
+    → Found (suc from) rest term
+    → Found from (span ∷ rest) term
+deeper from span rest term found = (suc found.0, omega found.1, found.2)
+
+abbrev pub IsGood : (sites from : ℕ) → List Span → Term → Type 0
+IsGood sites from spans term =
+    (term.span.first < term.span.last) × (term.span.last < sites) × Found from spans term
+
+abbrev pub IsGoodOne : (sites from : ℕ) → List Span → Term → Type 0
+IsGoodOne sites from spans term =
+    (term.span.first ≡ term.span.last) × (term.span.last < sites) × Found from spans term
+
+pub pairs-good : (sites from : ℕ) (spans : List Span)
+    → Fits sites spans
+    → Each (IsGood sites from spans) (pairs from spans)
+pairs-good _ _ [] _ = tt
+pairs-good sites from (span ∷ rest) fits =
+    let more : Each (IsGood sites from (span ∷ rest)) (pairs (suc from) rest) =
+      each-map (pairs (suc from) rest)
+        (λ term good. (good.0, good.1, deeper from span rest term good.2))
+        (pairs-good sites (suc from) rest fits.2) in
+    elim (one_or_two span) [
+      | inl two ↦
+          subst
+            (λ test.
+              Each (IsGood sites from (span ∷ rest))
+                (cond test [ record { index = from; span = span } ] [] ++ pairs (suc from) rest))
+            (sym two) ((let h = two in grind, fits.1, (0, omega, refl)), more)
+      | inr one ↦
+          subst
+            (λ test.
+              Each (IsGood sites from (span ∷ rest))
+                (cond test [ record { index = from; span = span } ] [] ++ pairs (suc from) rest))
+            (sym one) more
+    ]
+
+pub singles-good : (sites from : ℕ) (spans : List Span)
+    → Fits sites spans
+    → Each (λ route. IsGoodOne sites from spans (term_of route)) (singles from spans)
+singles-good _ _ [] _ = tt
+singles-good sites from (span ∷ rest) fits =
+    let more : Each (λ route. IsGoodOne sites from (span ∷ rest) (term_of route))
+        (singles (suc from) rest) =
+      each-map (singles (suc from) rest)
+        (λ route good. (good.0, good.1, deeper from span rest (term_of route) good.2))
+        (singles-good sites (suc from) rest fits.2) in
+    elim (one_or_two span) [
+      | inl two ↦
+          subst
+            (λ test.
+              Each (λ route. IsGoodOne sites from (span ∷ rest) (term_of route))
+                (cond test [] [ record { index = from; span = span; channel = 0 } ]
+                  ++ singles (suc from) rest))
+            (sym two) more
+      | inr one ↦
+          subst
+            (λ test.
+              Each (λ route. IsGoodOne sites from (span ∷ rest) (term_of route))
+                (cond test [] [ record { index = from; span = span; channel = 0 } ]
+                  ++ singles (suc from) rest))
+            (sym one) ((let h = one in let g = fits.0 in grind, fits.1, (0, omega, refl)), more)
+    ]
+
+pub each-moved {ℓ} :
+    {A : Type ℓ} {P : A → Type 0} {one other : List A} → Permᴰ one other → Each P one → Each P other
+each-moved Permᴰ.nil all = all
+each-moved {P = P} (Permᴰ.cons same rest) all = (subst P same all.0, each-moved rest all.1)
+each-moved {P = P} (Permᴰ.swap one other) all =
+    (subst P other all.1.0, (subst P one all.0, all.1.1))
+each-moved (Permᴰ.trans first second) all = each-moved second (each-moved first all)
+
+each-term : {P : Term → Type 0} (routes : List Route)
+    → Each P (map term_of routes)
+    → Each (λ route. P (term_of route)) routes
+each-term [] _ = tt
+each-term (route ∷ rest) all = (all.0, each-term rest all.1)
+
+-- ---- The words
+
+term_words : (sites : ℕ) → List Term → List (List Op)
+term_words sites = map λ term. word sites 0 term.index term.span
+
+words_of-terms : (sites : ℕ) (routes : List Route)
+    → words_of sites routes ≡ term_words sites (map term_of routes)
+unfolding term_words words_of
+words_of-terms _ [] = refl
+words_of-terms sites (route ∷ rest) =
+    ap (λ it. word sites 0 route.index route.span ∷ it) (words_of-terms sites rest)
+
+-- Those on one site and those on two are all the terms.
+split-words : (sites from : ℕ) (spans : List Span)
+    → Perm
+        (words_of sites (singles from spans) ++ term_words sites (pairs from spans))
+        (words sites from spans)
+unfolding term_words words_of
+split-words _ _ [] = Perm.nil
+split-words sites from (span ∷ rest) =
+    let ones : List (List Op) = words_of sites (singles (suc from) rest) in
+    let twos : List (List Op) = term_words sites (pairs (suc from) rest) in
+    let this : List Op = word sites 0 from span in
+    let more : Perm (ones ++ twos) (words sites (suc from) rest) =
+      split-words sites (suc from) rest in
+    elim (one_or_two span) [
+      | inl two ↦
+          subst
+            (λ test.
+              Perm
+                (words_of sites (
+                    cond test [] [ record { index = from; span = span; channel = 0 } ]
+                    ++ singles (suc from) rest)
+                  ++ term_words sites (
+                      cond test [ record { index = from; span = span } ] []
+                      ++ pairs (suc from) rest))
+                (this ∷ words sites (suc from) rest))
+            (sym two) (Perm.trans (middle ones this twos) (Perm.cons this more))
+      | inr one ↦
+          subst
+            (λ test.
+              Perm
+                (words_of sites (
+                    cond test [] [ record { index = from; span = span; channel = 0 } ]
+                    ++ singles (suc from) rest)
+                  ++ term_words sites (
+                      cond test [ record { index = from; span = span } ] []
+                      ++ pairs (suc from) rest))
+                (this ∷ words sites (suc from) rest))
+            (sym one) (Perm.cons this more)
+    ]
+
+pub all-words : (sites : ℕ) (spans : List Span) (twos : List Route)
+    → Permᴰ (pairs 0 spans) (map term_of twos)
+    → Perm (words_of sites (singles 0 spans ++ twos)) (words sites 0 spans)
+unfolding term_words
+all-words sites spans twos moved =
+    let together : words_of sites (singles 0 spans ++ twos)
+        ≡ words_of sites (singles 0 spans) ++ term_words sites (map term_of twos) =
+      words_of-append sites (singles 0 spans) twos
+      ∙ ap (λ it. words_of sites (singles 0 spans) ++ it) (words_of-terms sites twos) in
+    subst (λ it. Perm it (words sites 0 spans)) (sym together)
+      (Perm.trans
+        (Perm.append_left (words_of sites (singles 0 spans))
+          (Perm.map (λ term. word sites 0 term.index term.span) (Perm.symm ∣ moved ∣₁)))
+        (split-words sites 0 spans))
+
+-- ---- How many cross a site
+
+crosses : ℕ → Span → ℕ
+crosses site span = cond (leb span.first site && ltb site span.last) 1 0
+
+crossing_terms : (site : ℕ) → List Term → ℕ
+crossing_terms _ [] = 0
+crossing_terms site (term ∷ rest) = crosses site term.span + crossing_terms site rest
+
+crossing-moved : (site : ℕ) {one other : List Term}
+    → Permᴰ one other
+    → crossing_terms site one ≡ crossing_terms site other
+unfolding crossing_terms
+crossing-moved _ Permᴰ.nil = refl
+crossing-moved site (Permᴰ.cons same rest) =
+    let h = ap (λ term. crosses site term.span) same in omega (crossing-moved site rest)
+crossing-moved site (Permᴰ.swap one other) =
+    let h = ap (λ term. crosses site term.span) one in
+    let g = ap (λ term. crosses site term.span) other in omega
+crossing-moved site (Permᴰ.trans first second) =
+    crossing-moved site first ∙ crossing-moved site second
+
+crossing-pairs : (site from : ℕ) (spans : List Span)
+    → crossing_terms site (pairs from spans) ≡ crossing site spans
+unfolding crossing_terms crosses
+crossing-pairs _ _ [] = refl
+crossing-pairs site from (span ∷ rest) = elim (one_or_two span) [
+  | inl two ↦
+      subst
+        (λ test.
+          crossing_terms site
+            (cond test [ record { index = from; span = span } ] [] ++ pairs (suc from) rest)
+          ≡ crossing site (span ∷ rest))
+        (sym two) (ap (λ it. crosses site span + it) (crossing-pairs site (suc from) rest))
+  | inr one ↦
+      subst
+        (λ test.
+          crossing_terms site
+            (cond test [ record { index = from; span = span } ] [] ++ pairs (suc from) rest)
+          ≡ crossing site (span ∷ rest))
+        (sym one) let h = one in let g = crossing-pairs site (suc from) rest in grind
+]
+
+crossing-routes : (site : ℕ) (routes : List Route)
+    → crossing_terms site (map term_of routes) ≡ crossing site (spans_of routes)
+unfolding crossing_terms crosses
+crossing-routes _ [] = refl
+crossing-routes site (route ∷ rest) =
+    ap (λ it. crosses site route.span + it) (crossing-routes site rest)
+
+same-crossing : (site : ℕ) (spans : List Span) (twos : List Route)
+    → Permᴰ (pairs 0 spans) (map term_of twos)
+    → crossing site (spans_of twos) ≡ crossing site spans
+same-crossing site spans twos moved =
+    sym (crossing-routes site twos) ∙ sym (crossing-moved site moved) ∙ crossing-pairs site 0 spans
+
+none-crosses :
+    (sites site : ℕ) (spans : List Span) → Fits sites spans → sites ≤ site → crossing site spans ≡ 0
+none-crosses _ _ [] _ _ = refl
+none-crosses sites site (span ∷ rest) fits past =
+    let h = none-crosses sites site rest fits.2 past in let g = fits.1 in grind
+
+pub is-most : (sites : ℕ) (spans : List Span) (twos : List Route) (free : List ℕ)
+    → Fits sites spans
+    → Permᴰ (pairs 0 spans) (map term_of twos)
+    → Assigned twos free
+    → length free ≡ most_crossing sites spans
+is-most sites spans twos free fits moved assigned =
+    let up : most_crossing sites spans ≤ length free =
+      at-most sites spans (length free)
+        λ site. omega (assigned.most site, same-crossing site spans twos moved) in
+    elim assigned.least [
+      | inl none ↦ omega
+      | inr reach ↦
+          let site : ℕ = reach.0 in
+          let reached : length free ≤ crossing site spans =
+            omega (reach.1, same-crossing site spans twos moved) in
+          let cases : (site < sites) ⊎ (sites ≤ site) = omega in
+          elim cases [
+            | inl on ↦ omega (at-least sites spans site on)
+            | inr past ↦ omega (none-crosses sites site spans fits past)
+          ]
+    ]
+
+-- ---- The plan
+
+abbrev pub steps_for : (sites channels : ℕ) → List Span → List Route → List Step
+steps_for sites channels spans twos =
+    idle (suc channels) sites 0 ++ all_steps_of (suc channels) (singles 0 spans ++ twos)
+
+goods : (sites : ℕ) (spans : List Span) (twos : List Route)
+    → Fits sites spans
+    → Permᴰ (pairs 0 spans) (map term_of twos)
+    → Each (λ route. IsGood sites 0 spans (term_of route)) twos
+goods sites spans twos fits moved =
+    each-term twos (each-moved moved (pairs-good sites 0 spans fits))
+
+pub right-paths : (sites : ℕ) (spans : List Span) (twos : List Route) (free : List ℕ)
+    → Fits sites spans
+    → Permᴰ (pairs 0 spans) (map term_of twos)
+    → Assigned twos free
+    → Perm
+        (paths (steps_for sites (length free) spans twos) (suc (length free)) sites 0 0)
+        (words sites 0 spans)
+right-paths sites spans twos free fits moved assigned =
+    let ones-good = singles-good sites 0 spans fits in
+    let twos-good = goods sites spans twos fits moved in
+    Perm.trans
+      (all_paths sites (length free) (singles 0 spans) twos record {
+        are_ones = each-map (singles 0 spans) (λ _ good. good.0) ones-good;
+        are_twos = each-map twos (λ _ good. good.0) twos-good;
+        ones_end = each-map (singles 0 spans) (λ _ good. good.1) ones-good;
+        twos_end = each-map twos (λ _ good. good.1) twos-good;
+        below = assigned.below;
+        apart = assigned.apart;
+      })
+      (all-words sites spans twos moved)
+
+inside-append : (sites states : ℕ) (spans : List Span) (one other : List Step)
+    → Inside sites states spans one
+    → Inside sites states spans other
+    → Inside sites states spans (one ++ other)
+inside-append _ _ _ [] _ _ all = all
+inside-append sites states spans (step ∷ one) other all more =
+    (all.0, all.1, all.2, all.3, inside-append sites states spans one other all.4 more)
+
+inside-idle : (sites channels : ℕ) (spans : List Span) (count start : ℕ)
+    → start + count ≤ sites
+    → Inside sites (channels + 2) spans (idle (suc channels) count start)
+inside-idle _ _ _ zero _ _ = tt
+inside-idle sites channels spans (suc count) start small = (omega, omega, omega, tt, (omega, omega,
+    omega, tt, inside-idle sites channels spans count (suc start) omega))
+
+inside-passes : (sites states : ℕ) (spans : List Span) (state count start : ℕ)
+    → start + count ≤ sites
+    → state < states
+    → Inside sites states spans (passes state count start)
+inside-passes _ _ _ _ zero _ _ _ = tt
+inside-passes sites states spans state (suc count) start small less =
+    (omega, less, less, tt, inside-passes sites states spans state count (suc start) omega less)
+
+in-list :
+    (spans : List Span) (at : ℕ) {span : Span} → get_elem? spans at ≡ some span → at < length spans
+in-list [] _ found = absurd (grind only found)
+in-list (_ ∷ _) zero _ = omega
+in-list (_ ∷ rest) (suc at) found = omega only (in-list rest at found)
+
+inside-route : (sites channels : ℕ) (spans : List Span) (route : Route)
+    → route.span.first ≤ route.span.last
+    → route.span.last < sites
+    → Found 0 spans (term_of route)
+    → (route.span.first < route.span.last → route.channel < channels)
+    → Inside sites (channels + 2) spans (steps_of (suc channels) route)
+inside-route sites channels spans route ordered ending found below =
+    let at : get_elem? spans route.index ≡ some route.span =
+      ap (get_elem? spans) (let h = found.1 in let e : route.index ≡ found.0 = omega in e)
+      ∙ found.2 in
+    let there : route.index < length spans = in-list spans route.index at in
+    elim (one_or_two route.span) [
+      | inl two ↦
+          let less : route.span.first < route.span.last = let h = two in grind in
+          let small : route.channel < channels = below less in
+          subst
+            (λ test. Inside sites (channels + 2) spans (
+              cond test
+                (record {
+                  site = route.span.first;
+                  left = 0;
+                  right = suc route.channel;
+                  op = First route.index;
+                }
+                    ∷ passes (suc route.channel) (route.span.last - suc route.span.first)
+                        (suc route.span.first)
+                  ++ (record {
+                    site = route.span.last;
+                    left = suc route.channel;
+                    right = suc channels;
+                    op = Second route.index;
+                  }
+                      ∷ []))
+                [
+                  record {
+                    site = route.span.first;
+                    left = 0;
+                    right = suc channels;
+                    op = First route.index;
+                  },
+                ]))
+            (sym two) (omega, omega, omega, there,
+              inside-append sites (channels + 2) spans
+                (passes (suc route.channel) (route.span.last - suc route.span.first)
+                  (suc route.span.first))
+                [
+                  record {
+                    site = route.span.last;
+                    left = suc route.channel;
+                    right = suc channels;
+                    op = Second route.index;
+                  },
+                ]
+                (inside-passes sites (channels + 2) spans (suc route.channel)
+                  (route.span.last - suc route.span.first) (suc route.span.first) omega omega)
+                (ending, omega, omega, (route.span, at, less), tt))
+      | inr one ↦
+          subst
+            (λ test. Inside sites (channels + 2) spans (
+              cond test
+                (record {
+                  site = route.span.first;
+                  left = 0;
+                  right = suc route.channel;
+                  op = First route.index;
+                }
+                    ∷ passes (suc route.channel) (route.span.last - suc route.span.first)
+                        (suc route.span.first)
+                  ++ (record {
+                    site = route.span.last;
+                    left = suc route.channel;
+                    right = suc channels;
+                    op = Second route.index;
+                  }
+                      ∷ []))
+                [
+                  record {
+                    site = route.span.first;
+                    left = 0;
+                    right = suc channels;
+                    op = First route.index;
+                  },
+                ]))
+            (sym one) (omega, omega, omega, there, tt)
+    ]
+
+inside-routes : (sites channels : ℕ) (spans : List Span) (routes : List Route)
+    → Each
+        (λ route.
+          (route.span.first ≤ route.span.last)
+          × (route.span.last < sites)
+          × Found 0 spans (term_of route)
+          × (route.span.first < route.span.last → route.channel < channels))
+        routes
+    → Inside sites (channels + 2) spans (all_steps_of (suc channels) routes)
+inside-routes _ _ _ [] _ = tt
+inside-routes sites channels spans (route ∷ rest) all =
+    inside-append sites (channels + 2) spans (steps_of (suc channels) route)
+      (all_steps_of (suc channels) rest)
+      (inside-route sites channels spans route all.0.0 all.0.1 all.0.2 all.0.3)
+      (inside-routes sites channels spans rest all.1)
+
+pub all-inside : (sites : ℕ) (spans : List Span) (twos : List Route) (free : List ℕ)
+    → Fits sites spans
+    → Permᴰ (pairs 0 spans) (map term_of twos)
+    → Assigned twos free
+    → Inside sites (length free + 2) spans (steps_for sites (length free) spans twos)
+all-inside sites spans twos free fits moved assigned =
+    inside-append sites (length free + 2) spans (idle (suc (length free)) sites 0)
+      (all_steps_of (suc (length free)) (singles 0 spans ++ twos))
+      (inside-idle sites (length free) spans sites 0 omega)
+      (inside-routes sites (length free) spans (singles 0 spans ++ twos) (
+        each-append (singles 0 spans) twos
+          (each-map (singles 0 spans)
+            (λ route good.
+              (let h = good.0 in omega, good.1, good.2, λ two. let h = good.0 in absurd omega))
+            (singles-good sites 0 spans fits))
+          (joined twos (goods sites spans twos fits moved) assigned.below)))
+  where
+    joined : (routes : List Route)
+        → Each (λ route. IsGood sites 0 spans (term_of route)) routes
+        → Each (IsBelow (length free)) routes
+        → Each
+            (λ route.
+              (route.span.first ≤ route.span.last)
+              × (route.span.last < sites)
+              × Found 0 spans (term_of route)
+              × (route.span.first < route.span.last → route.channel < length free))
+            routes
+    joined [] _ _ = tt
+    joined (route ∷ rest) good below =
+        ((let h = good.0.0 in omega, good.0.1, good.0.2, λ _. below.0), joined rest good.1 below.1)
+
+pub two-sites : (sites : ℕ) (spans : List Span) (terms : List Term)
+    → Fits sites spans
+    → Permᴰ (pairs 0 spans) terms
+    → Each IsPair terms
+two-sites sites spans terms fits moved =
+    each-map terms (λ _ good. good.0) (each-moved moved (pairs-good sites 0 spans fits))
+
+-- What the last part of `plan` knows.
+pub record Finished (sites : ℕ) (spans : List Span) (channels : ℕ) (steps : List Step)
+    : Type 0 where
+  pub twos : List Route
+  pub free : List ℕ
+  pub fits : Fits sites spans
+  pub moved : Permᴰ (pairs 0 spans) (map term_of twos)
+  pub assigned : Assigned twos free
+  pub count : length free ≡ channels
+  pub laid_out :
+      steps ≡ idle (channels + 1) sites 0 ++ all_steps_of (channels + 1) (singles 0 spans ++ twos)
+
+mod _ (sites : ℕ) (spans : List Span) (channels : ℕ) (steps : List Step)
+    (it : Finished sites spans channels steps) where
+  same-steps : steps ≡ steps_for sites (length it.free) spans it.twos
+  same-steps =
+      let last : channels + 1 ≡ suc (length it.free) = omega it.count in
+      it.laid_out ∙ ap (λ n. idle n sites 0 ++ all_steps_of n (singles 0 spans ++ it.twos)) last
+
+  pub finished-paths : Perm (paths steps (channels + 1) sites 0 0) (words sites 0 spans)
+  finished-paths =
+      let last : suc (length it.free) ≡ channels + 1 = omega it.count in
+      subst (λ list. Perm (paths list (channels + 1) sites 0 0) (words sites 0 spans))
+        (sym same-steps)
+        (subst
+          (λ n.
+            Perm (paths (steps_for sites (length it.free) spans it.twos) n sites 0 0)
+              (words sites 0 spans))
+          last (right-paths sites spans it.twos it.free it.fits it.moved it.assigned))
+
+  pub finished-channels : channels ≡ most_crossing sites spans
+  finished-channels =
+      sym it.count ∙ is-most sites spans it.twos it.free it.fits it.moved it.assigned
+
+  pub finished-inside : Inside sites (channels + 2) spans steps
+  finished-inside = subst (Inside sites (channels + 2) spans) (sym same-steps) (
+      subst (λ n. Inside sites (n + 2) spans (steps_for sites (length it.free) spans it.twos))
+        it.count (all-inside sites spans it.twos it.free it.fits it.moved it.assigned))

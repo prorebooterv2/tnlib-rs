@@ -1,0 +1,89 @@
+//! Seeded random numbers. They aren't the numbers that the Rust crate's `StdRng` gives for the same seed.
+
+use crate::scalar::Scalar;
+use num_complex::{Complex32, Complex64};
+
+/// The generator SplitMix64. It isn't for cryptography.
+#[derive(Debug, Clone)]
+pub struct Rng {
+    state: u64,
+}
+
+impl Rng {
+    pub fn seed_from_u64(seed: u64) -> Self {
+        Rng { state: seed }
+    }
+
+    pub fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    /// One of the 2^53 multiples of 2^-53 in [0, 1).
+    pub fn next_f64(&mut self) -> f64 {
+        (self.next_u64() >> 11) as f64 / 9007199254740992.0
+    }
+
+    /// A number below `limit`, which can't be zero.
+    pub fn below(&mut self, limit: usize) -> usize {
+        self.next_u64() as usize % limit
+    }
+
+    /// A standard normal, by the polar method of Marsaglia.
+    pub fn next_normal(&mut self) -> f64 {
+        loop {
+            let (x, y) = (2.0 * self.next_f64() - 1.0, 2.0 * self.next_f64() - 1.0);
+            let s = x * x + y * y;
+            if s > 0.0 && s < 1.0 {
+                return x * (-2.0 * s.ln() / s).sqrt();
+            }
+        }
+    }
+}
+
+/// Scalars that can be drawn at random. Closed, like `Scalar`.
+pub trait RandomScalar: Scalar {
+    /// Uniform in [0, 1), in each part.
+    fn sample_uniform(rng: &mut Rng) -> Self;
+    /// Standard normal. For a complex number, the mean of `|z|^2` is 1.
+    fn sample_normal(rng: &mut Rng) -> Self;
+}
+
+impl RandomScalar for f32 {
+    fn sample_uniform(rng: &mut Rng) -> Self {
+        (rng.next_u64() >> 40) as f32 / 16777216.0
+    }
+    fn sample_normal(rng: &mut Rng) -> Self {
+        rng.next_normal() as f32
+    }
+}
+
+impl RandomScalar for f64 {
+    fn sample_uniform(rng: &mut Rng) -> Self {
+        rng.next_f64()
+    }
+    fn sample_normal(rng: &mut Rng) -> Self {
+        rng.next_normal()
+    }
+}
+
+macro_rules! impl_random_complex {
+    ($t:ident, $real:ident) => {
+        impl RandomScalar for $t {
+            fn sample_uniform(rng: &mut Rng) -> Self {
+                let re = $real::sample_uniform(rng);
+                $t::new(re, $real::sample_uniform(rng))
+            }
+            fn sample_normal(rng: &mut Rng) -> Self {
+                let scale = std::f64::consts::FRAC_1_SQRT_2 as $real;
+                let re = $real::sample_normal(rng) * scale;
+                $t::new(re, $real::sample_normal(rng) * scale)
+            }
+        }
+    };
+}
+impl_random_complex!(Complex32, f32);
+impl_random_complex!(Complex64, f64);

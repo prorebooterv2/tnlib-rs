@@ -1,0 +1,175 @@
+//! Products of dense matrices, on one thread.
+//!
+//! The loops follow the usual blocked algorithm (Goto and van de Geijn), as the `matrixmultiply` crate does.
+//! Each entry is the sum, over blocks of `KC` terms, of a chain of fused multiply-adds that starts at zero.
+//! `matrixmultiply` 0.3 takes the same `KC` and the same chains on a processor with FMA, so the two agree in
+//! every bit, whatever the sizes of the tiles and of the other blocks. README.md has the exceptions.
+
+use num_complex::Complex;
+
+#[macro_use]
+mod blocked;
+mod complex;
+mod real;
+
+/// Terms of each sum that are taken at a time. This is the only block size that changes the rounding.
+const KC: usize = 256;
+
+macro_rules! products {
+    ($($(#[$doc:meta])* $name:ident: $T:ty, $kernel:path, $zero:expr;)*) => {$(
+        $(#[$doc])*
+        ///
+        /// Overwrites `c` with the product of `a` (`m` by `k`) and `b` (`k` by `n`). All three are contiguous, row by
+        /// row. It panics if a slice doesn't have exactly the matrix's length.
+        pub fn $name(m: usize, k: usize, n: usize, a: &[$T], b: &[$T], c: &mut [$T]) {
+            check_length("a", m, k, a.len());
+            check_length("b", k, n, b.len());
+            check_length("c", m, n, c.len());
+            if k == 0 {
+                c.fill($zero);
+            } else if m > 0 && n > 0 {
+                $kernel(m, k, n, a, b, c);
+            }
+        }
+    )*};
+}
+
+products! {
+    /// For `f32`.
+    sgemm: f32, real::single::multiply, 0.0;
+    /// For `f64`.
+    dgemm: f64, real::double::multiply, 0.0;
+    /// For `Complex32`.
+    cgemm: Complex<f32>, complex::single::multiply, Complex { re: 0.0, im: 0.0 };
+    /// For `Complex64`.
+    zgemm: Complex<f64>, complex::double::multiply, Complex { re: 0.0, im: 0.0 };
+}
+
+macro_rules! sums {
+    ($($(#[$doc:meta])* $name:ident: $T:ty, $Packed:ident, $Buffers:ty, $kernels:path;)*) => {$(
+        /// Room for the packed blocks of a product that is added, which one product can leave to the next.
+        pub struct $Packed($Buffers);
+
+        impl $Packed {
+            pub fn new() -> $Packed {
+                $Packed(<$Buffers>::new())
+            }
+        }
+
+        $(#[$doc])*
+        ///
+        /// Adds to `c` the product of `a` (`m` by `k`) and `b` (`k` by `n`). Row `i` of a matrix starts at `i` times
+        /// the stride that follows it. It panics if a matrix doesn't fit in its slice, or if its rows overlap.
+        pub fn $name(
+            m: usize,
+            k: usize,
+            n: usize,
+            a: &[$T],
+            a_stride: usize,
+            b: &[$T],
+            b_stride: usize,
+            c: &mut [$T],
+            c_stride: usize,
+            packed: &mut $Packed,
+        ) {
+            if m == 0 || k == 0 || n == 0 {
+                return;
+            }
+            check_strided("a", m, k, a_stride, a.len());
+            check_strided("b", k, n, b_stride, b.len());
+            check_strided("c", m, n, c_stride, c.len());
+            $kernels(m, k, n, a, a_stride, b, b_stride, c, c_stride, true, &mut packed.0);
+        }
+    )*};
+}
+
+sums! {
+    /// For `f32`.
+    sgemm_add: f32, PackedSingle, real::single::Packed, real::single::multiply_strided;
+    /// For `f64`.
+    dgemm_add: f64, PackedDouble, real::double::Packed, real::double::multiply_strided;
+}
+
+/// `rows` and `columns` aren't zero. In this dialect, a product or sum that overflows panics too.
+fn check_strided(name: &str, rows: usize, columns: usize, stride: usize, length: usize) {
+    assert!(
+        columns <= stride && (rows - 1) * stride + columns <= length,
+        "{name} is {rows} by {columns} with a stride of {stride}, but has {length} elements"
+    );
+}
+
+/// The code below this module checks no index, so every length has to be right.
+fn check_length(name: &str, rows: usize, columns: usize, length: usize) {
+    assert!(
+        rows.checked_mul(columns) == Some(length),
+        "{name} has {length} elements, but should be {rows} by {columns}"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn takes_empty_matrices() {
+        dgemm(0, 3, 3, &[], &[1.0; 9], &mut []);
+        dgemm(3, 3, 0, &[1.0; 9], &[], &mut []);
+        let mut c = [7.0; 6];
+        dgemm(3, 0, 2, &[], &[], &mut c);
+        assert_eq!(c, [0.0; 6]);
+    }
+
+    /// Every size around the tiles' and one beyond a block, against the plain loops. All numbers are small integers.
+    #[test]
+    fn adds_products_of_strided_matrices() {
+        let mut packed = PackedDouble::new();
+        for (m, k) in [(1, 1), (3, 5), (4, 8), (97, 3), (5, 300)] {
+            for n in 1..26 {
+                let (a_stride, b_stride, c_stride) = (k + 2, n + 1, n + 3);
+                let a: Vec<f64> = (0..m * a_stride).map(|i| (i * 7 % 11) as f64 - 5.0).collect();
+                let b: Vec<f64> = (0..k * b_stride).map(|i| (i * 5 % 13) as f64 - 6.0).collect();
+                let mut c: Vec<f64> = (0..m * c_stride).map(|i| (i % 17) as f64).collect();
+                let mut expected = c.clone();
+                for i in 0..m {
+                    for p in 0..k {
+                        for j in 0..n {
+                            expected[i * c_stride + j] += a[i * a_stride + p] * b[p * b_stride + j];
+                        }
+                    }
+                }
+                dgemm_add(m, k, n, &a, a_stride, &b, b_stride, &mut c, c_stride, &mut packed);
+                assert_eq!(c, expected);
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "c is 2 by 3 with a stride of 4, but has 6 elements")]
+    fn refuses_a_short_strided_c() {
+        dgemm_add(2, 1, 3, &[1.0; 2], 1, &[1.0; 3], 3, &mut [0.0; 6], 4, &mut PackedDouble::new());
+    }
+
+    #[test]
+    #[should_panic(expected = "a has 5 elements")]
+    fn refuses_a_short_a() {
+        dgemm(2, 3, 2, &[1.0; 5], &[1.0; 6], &mut [0.0; 4]);
+    }
+
+    #[test]
+    #[should_panic(expected = "b has 5 elements")]
+    fn refuses_a_short_b() {
+        zgemm(1, 3, 2, &[Complex::<f64>::new(1.0, 0.0); 3], &[Complex::<f64>::new(1.0, 0.0); 5], &mut []);
+    }
+
+    #[test]
+    #[should_panic(expected = "c has 3 elements")]
+    fn refuses_a_short_c() {
+        sgemm(2, 3, 2, &[1.0; 6], &[1.0; 6], &mut [0.0; 3]);
+    }
+
+    #[test]
+    #[should_panic(expected = "a has 0 elements")]
+    fn refuses_sizes_whose_product_overflows() {
+        dgemm(1 << 32, 1 << 32, 0, &[], &[], &mut []);
+    }
+}

@@ -1,0 +1,138 @@
+//! The loops around a microkernel, the same for each type of number.
+//!
+//! The module that calls `blocked!` has these items:
+//!
+//! - `KC`, `MC` and `NC`, the sizes of the packed blocks,
+//! - `MR` and `NR`, the rows and columns of a tile,
+//! - `STEP`, the vectors that a strip of B has for each of the `KC` terms (a strip of A has one),
+//! - `pack_a`, `pack_b`, `kernel`, and `partial_kernel`, which stores at least the first `columns` of a tile.
+
+/// `$T` is the type of number, `$A` and `$B` the vectors of packed A and packed B, and `$zero` a `$T`.
+macro_rules! blocked {
+    ($T:ty, $A:ty, $B:ty, $zero:expr) => {
+        /// Overwrites `c` with the product of `a` (`m` by `k`) and `b` (`k` by `n`). All three are contiguous, row
+        /// by row. No size may be zero, and nothing checks the lengths.
+        pub fn multiply(m: usize, k: usize, n: usize, a: &[$T], b: &[$T], c: &mut [$T]) {
+            multiply_strided(m, k, n, a, k, b, n, c, n, false, &mut Packed::new());
+        }
+
+        /// Room for the packed blocks, which one product can leave to the next.
+        #[derive(Drop)]
+        pub struct Packed {
+            a: Vec<$A>,
+            b: Vec<$B>,
+        }
+
+        impl Packed {
+            pub fn new() -> Packed {
+                Packed { a: Vec::new(), b: Vec::new() }
+            }
+        }
+
+        /// Overwrites `c` with the product, or adds the product to it if `is_sum`. A matrix's row `i` starts at `i`
+        /// times its stride. No size may be zero, and nothing checks the lengths.
+        pub fn multiply_strided(
+            m: usize,
+            k: usize,
+            n: usize,
+            a: &[$T],
+            a_stride: usize,
+            b: &[$T],
+            b_stride: usize,
+            c: &mut [$T],
+            c_stride: usize,
+            is_sum: bool,
+            packed: &mut Packed,
+        ) {
+            let (kc_most, mc_most, nc_most) = (k.min(KC), m.min(MC), n.min(NC));
+            let a_length = mc_most.div_ceil(MR) * kc_most;
+            if packed.a.len() < a_length {
+                packed.a = vec![<$A>::splat(0.0); a_length];
+            }
+            let b_length = nc_most.div_ceil(NR) * STEP * kc_most;
+            if packed.b.len() < b_length {
+                packed.b = vec![<$B>::splat(0.0); b_length];
+            }
+            let (a_pack, b_pack): (&mut [$A], &mut [$B]) = (&mut packed.a, &mut packed.b);
+
+            let mut jc = 0;
+            while jc < n {
+                let nc = (n - jc).min(NC);
+                let mut pc = 0;
+                while pc < k {
+                    let kc = (k - pc).min(KC);
+                    pack_b(kc, nc, &b[pc * b_stride + jc..(pc + kc - 1) * b_stride + jc + nc], b_stride, b_pack);
+                    let mut ic = 0;
+                    while ic < m {
+                        let mc = (m - ic).min(MC);
+                        pack_a(mc, kc, &a[ic * a_stride + pc..(ic + mc - 1) * a_stride + pc + kc], a_stride, a_pack);
+                        let block = &mut c[ic * c_stride + jc..(ic + mc - 1) * c_stride + jc + nc];
+                        multiply_block(mc, kc, nc, a_pack, b_pack, pc == 0 && !is_sum, block, c_stride);
+                        ic += mc;
+                    }
+                    pc += kc;
+                }
+                jc += nc;
+            }
+        }
+
+        /// Runs the microkernel on each tile of a packed block. Row `i` of the block starts at `c[i * stride]`.
+        #[inline(never)]
+        fn multiply_block(
+            mc: usize,
+            kc: usize,
+            nc: usize,
+            a: &[$A],
+            b: &[$B],
+            is_first: bool,
+            c: &mut [$T],
+            stride: usize,
+        ) {
+            let mut j = 0;
+            while j < nc {
+                let b_strip = &b[j / NR * STEP * kc..(j / NR + 1) * STEP * kc];
+                let columns = (nc - j).min(NR);
+                let mut i = 0;
+                while i < mc {
+                    let a_strip = &a[i / MR * kc..(i / MR + 1) * kc];
+                    let rows = (mc - i).min(MR);
+                    let tile = &mut c[i * stride + j..(i + rows - 1) * stride + j + columns];
+                    if rows == MR && columns == NR {
+                        kernel(kc, a_strip, b_strip, is_first, tile, stride);
+                    } else {
+                        partial_tile(kc, a_strip, b_strip, is_first, tile, stride, rows, columns);
+                    }
+                    i += MR;
+                }
+                j += NR;
+            }
+        }
+
+        /// Computes a whole tile to the side, and keeps its first `rows` and `columns`.
+        #[inline(never)]
+        fn partial_tile(
+            kc: usize,
+            a: &[$A],
+            b: &[$B],
+            is_first: bool,
+            c: &mut [$T],
+            stride: usize,
+            rows: usize,
+            columns: usize,
+        ) {
+            let mut tile = [$zero; MR * NR];
+            partial_kernel(kc, a, b, columns, &mut tile);
+            let mut r = 0;
+            while r < rows {
+                let mut j = 0;
+                while j < columns {
+                    let x = tile[r * NR + j];
+                    let at = r * stride + j;
+                    c[at] = if is_first { x } else { c[at] + x };
+                    j += 1;
+                }
+                r += 1;
+            }
+        }
+    };
+}

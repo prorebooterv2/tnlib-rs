@@ -1,0 +1,185 @@
+//! Householder reflectors `H = 1 - tau v vᴴ`, where `v` starts with a 1, one at a time and in blocks.
+//!
+//! In `v`, reflector `k` is in column `k`, from row `k + offset` on. What is above it isn't read.
+
+use crate::numbers::{Factor, Number, Numbers, View, ViewMut, Workspace, columns_axpy, gemm_add, squares, transpose};
+use crate::scalar::LinalgReal;
+
+/// Reflectors that are applied at a time.
+const BLOCK: usize = 48;
+/// Vectors of at most this length are multiplied by one reflector at a time.
+pub const SMALL: usize = 64;
+
+/// Makes `x` the vector of a reflector for which `Hᴴ x` was `(value, 0, .., 0)`, and gives `value` and `tau`.
+pub fn reflect<R: LinalgReal>(x: &mut ViewMut<R>) -> (R, Number<R>) {
+    let first = x.get(0);
+    x.set(0, Number::real(R::one()));
+    let mut rest = x.tail_mut(1);
+    let mut others = squares(rest.view());
+    if others < R::tiny() * R::tiny() {
+        rest.clear();
+        if first.im.abs() < R::tiny() {
+            return (first.re, Number::real(R::zero()));
+        }
+        others = R::zero();
+    }
+    let norm = (first.square() + others).sqrt();
+    // The sign avoids cancellation.
+    let value = if first.re > R::zero() { -norm } else { norm };
+    rest.scale((first - Number::real(value)).inverse());
+    (value, Number { re: (value - first.re) / value, im: -first.im / value })
+}
+
+/// Multiplies the first `count` columns of `a` by the reflector `1 - tau v vᴴ`.
+pub fn reflect_columns<R: LinalgReal>(
+    v: View<R>,
+    tau: Number<R>,
+    a: &mut ViewMut<R>,
+    stride: usize,
+    count: usize,
+) {
+    if v.is_complex() {
+        R::reflect_columns_complex([v.re, v.im], [tau.re, tau.im], [&mut *a.re, &mut *a.im], stride, count);
+    } else {
+        R::reflect_columns(v.re, tau.re, a.re, stride, count);
+    }
+}
+
+/// Multiplies vectors by the product of reflectors `0, 1, ..`, of which the last one acts first.
+///
+/// The vectors in `c` are contiguous, and have `rows` numbers, as the columns of `v` do. If `is_identity`, they are the
+/// first ones of the identity matrix.
+pub fn apply_reflectors<R: LinalgReal>(
+    v: View<R>,
+    rows: usize,
+    offset: usize,
+    taus: &[Number<R>],
+    c: &mut Numbers<R>,
+    is_identity: bool,
+    space: &mut Workspace<R>,
+) {
+    let count = c.len() / rows;
+    if rows <= SMALL {
+        for k in (0..taus.len()).rev() {
+            // The vectors before `top` are still those of the identity, with zeros from `top` on.
+            let top = k + offset;
+            let first = if is_identity { top } else { 0 };
+            if first < count {
+                let v = v.range(k * rows + top, (k + 1) * rows);
+                reflect_columns(v, taus[k], &mut c.tail_mut(first * rows + top), rows, count - first);
+            }
+        }
+        return;
+    }
+    let mut block = Block::new(rows, BLOCK.min(taus.len()), count, v.is_complex());
+    for i in (0..taus.len().div_ceil(BLOCK)).rev() {
+        let start = i * BLOCK;
+        let end = (start + BLOCK).min(taus.len());
+        let top = start + offset;
+        let first = if is_identity { top } else { 0 };
+        if first >= count {
+            continue;
+        }
+        block.load(v, rows, start, top, &taus[start..end], space);
+        block.apply(false, count - first, &mut c.tail_mut(first * rows + top), rows, space);
+    }
+}
+
+/// The product `1 - V T Vᴴ` of some reflectors, and buffers to multiply by it.
+pub struct Block<R> {
+    length: usize,
+    width: usize,
+    /// V, column by column, with zeros above each 1.
+    v: Factor<R>,
+    /// The conjugate of V, row by row.
+    v_rows: Factor<R>,
+    /// `-T`, column by column.
+    t: Factor<R>,
+    /// `-T`, conjugated, row by row.
+    t_rows: Factor<R>,
+    products: Numbers<R>,
+    more_products: Numbers<R>,
+}
+
+impl<R: LinalgReal> Block<R> {
+    /// For up to `width` reflectors of at most `length` numbers, and up to `count` vectors.
+    pub fn new(length: usize, width: usize, count: usize, is_complex: bool) -> Self {
+        Block {
+            length: 0,
+            width: 0,
+            v: Factor::zeros(length * width, is_complex),
+            v_rows: Factor::zeros(length * width, is_complex),
+            t: Factor::zeros(width * width, is_complex),
+            t_rows: Factor::zeros(width * width, is_complex),
+            products: Numbers::zeros(count.max(width) * width, is_complex),
+            more_products: Numbers::zeros(count * width, is_complex),
+        }
+    }
+
+    /// Takes the reflectors in the columns of `a` from `start` on. The first one begins in row `top`.
+    pub fn load(
+        &mut self,
+        a: View<R>,
+        rows: usize,
+        start: usize,
+        top: usize,
+        taus: &[Number<R>],
+        space: &mut Workspace<R>,
+    ) {
+        let (length, width) = (rows - top, taus.len());
+        self.length = length;
+        self.width = width;
+        for i in 0..width {
+            let from = (start + i) * rows;
+            let mut column = self.v.numbers.range_mut(i * length, (i + 1) * length);
+            column.range_mut(0, i).clear();
+            column.tail_mut(i).copy_from(a.range(from + top + i, from + rows));
+        }
+        let size = length * width;
+        self.v.update(size);
+        let mut v_rows = self.v_rows.numbers.range_mut(0, size);
+        transpose(width, length, self.v.numbers.range(0, size), length, &mut v_rows, width);
+        v_rows.conjugate();
+        self.v_rows.update(size);
+
+        // Row i has the products v_jᴴ v_i for each j.
+        let mut gram = self.products.range_mut(0, width * width);
+        gram.clear();
+        let v = self.v.numbers.range(0, size);
+        gemm_add(width, length, width, v, length, &self.v_rows, 0, width, &mut gram, width, space);
+
+        // The product of the first i reflectors, times the next one, adds this column to -T.
+        for i in 0..width {
+            gram.range_mut(i * width, i * width + i).scale(taus[i].scale(-R::one()));
+            let (done, mut new) = self.t.numbers.split_at_mut(i * width);
+            let mut new = new.range_mut(0, width);
+            new.clear();
+            let factors = gram.view().range(i * width, i * width + i);
+            columns_axpy(done.view(), width, factors, &mut new);
+            new.set(i, taus[i].scale(-R::one()));
+        }
+        self.t.update(width * width);
+        let mut t_rows = self.t_rows.numbers.range_mut(0, width * width);
+        transpose(width, width, self.t.numbers.range(0, width * width), width, &mut t_rows, width);
+        t_rows.conjugate();
+        self.t_rows.update(width * width);
+    }
+
+    /// Multiplies `count` vectors by the product, or by its adjoint. They are `stride` apart in `c`, which starts at the
+    /// first reflector's first row.
+    pub fn apply(&mut self, is_adjoint: bool, count: usize, c: &mut ViewMut<R>, stride: usize, space: &mut Workspace<R>) {
+        if count == 0 {
+            return;
+        }
+        let (length, width) = (self.length, self.width);
+        // Each vector is a row of C, which becomes C - C conj(V) Tᵀ Vᵀ, or with conj(T) for the adjoint.
+        let mut products = self.products.range_mut(0, count * width);
+        products.clear();
+        gemm_add(count, length, width, c.view(), stride, &self.v_rows, 0, width, &mut products, width, space);
+        let t = if is_adjoint { &self.t_rows } else { &self.t };
+        let mut more = self.more_products.range_mut(0, count * width);
+        more.clear();
+        gemm_add(count, width, width, products.view(), width, t, 0, width, &mut more, width, space);
+        gemm_add(count, width, length, more.view(), width, &self.v, 0, length, c, stride, space);
+    }
+}

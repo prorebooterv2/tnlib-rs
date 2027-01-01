@@ -1,0 +1,116 @@
+//! Where the elements of a block are in the dense tensor, whose legs have their states in the order of `charges()`.
+
+use crate::index::TensorIndex;
+
+/// For each sector of a leg, the positions of its states, ascending.
+pub fn sector_states(index: &TensorIndex) -> Vec<Vec<usize>> {
+    let sectors = index.sectors();
+    let mut states: Vec<Vec<usize>> = Vec::with_capacity(sectors.len());
+    for &m in index.multiplicities() {
+        states.push(Vec::with_capacity(m as usize));
+    }
+    let charges = index.charges();
+    for i in 0..charges.len() {
+        let s = sectors.binary_search(&charges[i]).expect("each charge has a sector");
+        states[s].push(i);
+    }
+    states
+}
+
+/// The dense tensor's buffer, row by row, as seen from the blocks.
+pub struct DensePlaces {
+    /// For each leg and each of its sectors, how far each state is from the start of the buffer.
+    offsets: Vec<Vec<Vec<usize>>>,
+    sectors: Vec<Vec<i64>>,
+}
+
+impl DensePlaces {
+    /// The product of the legs' dimensions must not overflow.
+    pub fn new(indices: &[TensorIndex]) -> Self {
+        let mut offsets = Vec::with_capacity(indices.len());
+        let mut stride = 1;
+        for index in indices.iter().rev() {
+            let mut states = sector_states(index);
+            for list in &mut states {
+                for at in list.iter_mut() {
+                    *at *= stride;
+                }
+            }
+            offsets.push(states);
+            stride *= index.dim();
+        }
+        offsets.reverse();
+        DensePlaces { offsets, sectors: indices.iter().map(|i| i.sectors().to_vec()).collect() }
+    }
+
+    /// The lists for a block, one for each leg. A sector that the leg doesn't have is an empty list.
+    pub fn of_block(&self, key: &[i64]) -> Vec<&[usize]> {
+        assert!(key.len() == self.sectors.len(), "a key has a charge for each leg");
+        let mut lists: Vec<&[usize]> = Vec::with_capacity(key.len());
+        for i in 0..key.len() {
+            lists.push(match self.sectors[i].binary_search(&key[i]) {
+                Ok(s) => &self.offsets[i][s],
+                Err(_) => &[],
+            });
+        }
+        lists
+    }
+}
+
+/// Calls `f` with the sum for each choice of a number from every list, the last list fastest.
+///
+/// With no list, there is one choice, whose sum is zero.
+pub fn for_each_sum(lists: &[&[usize]], mut f: impl FnMut(usize)) {
+    if lists.iter().any(|list| list.is_empty()) {
+        return;
+    }
+    let mut chosen = vec![0; lists.len()];
+    let mut sum: usize = lists.iter().map(|list| list[0]).sum();
+    loop {
+        f(sum);
+        // Goes to the next choice, or returns after the last one.
+        let mut i = lists.len();
+        loop {
+            if i == 0 {
+                return;
+            }
+            i -= 1;
+            sum -= lists[i][chosen[i]];
+            chosen[i] += 1;
+            if chosen[i] < lists[i].len() {
+                sum += lists[i][chosen[i]];
+                break;
+            }
+            chosen[i] = 0;
+            sum += lists[i][0];
+        }
+    }
+}
+
+/// Splits a block's lists into those that choose a row, and the one along the row.
+pub fn rows_and_columns<'a, 'b>(lists: &'b [&'a [usize]]) -> (&'b [&'a [usize]], &'a [usize]) {
+    match lists.split_last() {
+        Some((last, others)) => (others, *last),
+        None => (lists, &[0]),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sums(lists: &[&[usize]]) -> Vec<usize> {
+        let mut found = Vec::new();
+        for_each_sum(lists, |sum| found.push(sum));
+        found
+    }
+
+    #[test]
+    fn sums_are_in_logical_order() {
+        assert_eq!(sums(&[]), vec![0]);
+        assert_eq!(sums(&[&[3, 1]]), vec![3, 1]);
+        assert_eq!(sums(&[&[10, 30], &[2, 0, 5]]), vec![12, 10, 15, 32, 30, 35]);
+        assert_eq!(sums(&[&[10, 30], &[]]), Vec::<usize>::new());
+        assert_eq!(sums(&[&[], &[1]]), Vec::<usize>::new());
+    }
+}

@@ -1,0 +1,21 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# src/lib.rs is a link to the Rust crate's test, which this compiles as it is.
+rattle_library(
+    name = "net_relabel",
+    proved = False,
+    deps = [
+        "//tn_core",
+        "//tn_net",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "net_relabel_test",
+    size = "small",
+    crate = ":net_relabel",
+    o3 = True,
+    proved = False,
+    whole_program = True,
+)

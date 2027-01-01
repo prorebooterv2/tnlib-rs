@@ -1,0 +1,560 @@
+//! The triangular Schur form of a Hessenberg matrix, by QR iteration.
+//!
+//! `single_shift` is the usual iteration, as in LAPACK's `zlahqr`, for small matrices. For larger ones, `decompose` works as
+//! `zlaqr0` does (Braman, Byers and Mathias, "The Multishift QR Algorithm", parts I and II): it chases many shifts at a
+//! time, close together, and looks for eigenvalues that are done in a whole window at the end (`deflate`). Both do their
+//! rotations in a small copy of the matrix, and multiply the rest by the product of the rotations. COPYING.LAPACK has
+//! LAPACK's license.
+
+use super::hessenberg::reflect_rows;
+use crate::numbers::{Factor, Number, Numbers, View, ViewMut, Workspace, gemm_add};
+use crate::reflect::{reflect, reflect_columns};
+use crate::scalar::LinalgReal;
+use crate::svd::SvdError;
+use tn_core::Scalar;
+
+/// Up to this size, a block is left to `single_shift`.
+const SMALL: usize = 64;
+/// Sweeps of `single_shift` for each eigenvalue, on average. Two or three are usual.
+const SWEEPS: usize = 30;
+/// Rounds of `decompose` in a row in which no eigenvalue is found. One or two are usual.
+const ROUNDS: usize = 60;
+
+/// Takes the Hessenberg matrix `h` to its triangular form, and multiplies `z` by the same unitary matrix on the right. The
+/// columns of both are contiguous.
+pub fn decompose<R: LinalgReal>(
+    n: usize,
+    h: &mut Numbers<R>,
+    z: &mut Numbers<R>,
+    space: &mut Workspace<R>,
+) -> Result<(), SvdError> {
+    let mut iteration = Iteration { n, h, z, space };
+    let mut end = n;
+    let mut rounds = 0;
+    while end > 0 {
+        let mut start = end - 1;
+        while start > 0 && !is_negligible(iteration.h.view(), n, start) {
+            start -= 1;
+        }
+        if start > 0 {
+            iteration.h.view_mut().set((start - 1) * n + start, zero());
+        }
+        // A block that is much smaller than the matrix is solved apart, so that the rest is multiplied only once.
+        if end - start <= SMALL.max(n / 2) {
+            if end - start > 1 {
+                iteration.finish(start, end)?;
+            }
+            end = start;
+            rounds = 0;
+            continue;
+        }
+        if rounds == ROUNDS {
+            return Err(SvdError::NoConvergence);
+        }
+        rounds += 1;
+        let size = end - start;
+        let count = shift_count(size);
+        let window = count * 3 / 2;
+        let Deflated { found, mut shifts } = iteration.deflate(start, end, window)?;
+        if found > 0 {
+            rounds = 1;
+        }
+        // If the window had many eigenvalues that were done, the next one may too.
+        if found * 100 > window * 14 {
+            continue;
+        }
+        if rounds % 6 == 0 {
+            // Shifts that have nothing to do with the matrix's structure, in case the usual ones go around in circles.
+            for i in 0..shifts.len() {
+                let k = end - 1 - i;
+                let beside = iteration.h.view().get((k - 1) * n + k);
+                shifts[i] = iteration.h.view().get(k * n + k) + Number::real(size_of(beside) * R::from_f64(0.75));
+            }
+        }
+        shifts.truncate(count);
+        iteration.sweep(start, end, &shifts);
+    }
+    Ok(())
+}
+
+/// Shifts for each sweep over a block of this size. LAPACK's `iparmq` has fewer for small blocks, which was slower here.
+fn shift_count(size: usize) -> usize {
+    if size < 130 {
+        16
+    } else if size < 200 {
+        24
+    } else if size < 590 {
+        size / size.ilog2() as usize
+    } else {
+        64
+    }
+}
+
+fn zero<R: LinalgReal>() -> Number<R> {
+    Number::real(R::zero())
+}
+
+/// `|re| + |im|`
+fn size_of<R: LinalgReal>(x: Number<R>) -> R {
+    x.re.abs() + x.im.abs()
+}
+
+/// Whether the number left of the diagonal in row `k` is no more than rounding errors.
+fn is_negligible<R: LinalgReal>(h: View<R>, stride: usize, k: usize) -> bool {
+    let beside = size_of(h.get((k - 1) * stride + k));
+    let near = size_of(h.get((k - 1) * stride + k - 1)) + size_of(h.get(k * stride + k));
+    is_small(beside, near)
+}
+
+/// Whether `x` is no more than a rounding error of `near`, or of a rounding error of the matrix's largest number, which is
+/// about 1. Without the second, the rounding errors that are left of a matrix of low rank may never converge.
+fn is_small<R: LinalgReal>(x: R, near: R) -> bool {
+    let epsilon = R::from_f64(R::epsilon());
+    x <= epsilon * near || x <= epsilon * epsilon
+}
+
+/// The rotation `[c, s; -conj(s), c]` that takes `(x, y)` to `(r, 0)`, for a real `c`.
+struct Rotation<R> {
+    c: R,
+    s: Number<R>,
+    r: Number<R>,
+}
+
+impl<R: LinalgReal> Rotation<R> {
+    fn new(x: Number<R>, y: Number<R>) -> Self {
+        // The squares of tiny numbers would lose digits, and the rotation wouldn't be unitary. So they are scaled first, and
+        // a number that is tiny beside the other counts as zero.
+        let size = if size_of(x) > size_of(y) { size_of(x) } else { size_of(y) };
+        if size > R::zero() && size < R::tiny().sqrt() {
+            let unit = R::one() / size;
+            if !unit.is_finite() {
+                return Rotation { c: R::one(), s: zero(), r: x };
+            }
+            let scaled = Self::new(x.scale(unit), y.scale(unit));
+            return Rotation { r: scaled.r.scale(size), ..scaled };
+        }
+        if size_of(y) <= R::tiny() {
+            return Rotation { c: R::one(), s: zero(), r: x };
+        }
+        let (x_square, y_square) = (x.square(), y.square());
+        if size_of(x) <= R::tiny() {
+            let size = y_square.sqrt();
+            return Rotation { c: R::zero(), s: y.conj().scale(R::one() / size), r: Number::real(size) };
+        }
+        let x_size = x_square.sqrt();
+        let size = (x_square + y_square).sqrt();
+        let phase = x.scale(R::one() / x_size);
+        Rotation { c: x_size / size, s: (phase * y.conj()).scale(R::one() / size), r: phase.scale(size) }
+    }
+
+    /// Rotates rows `k` and `k + 1`, in the columns `from..to`.
+    fn rotate_rows(&self, a: &mut ViewMut<R>, stride: usize, k: usize, from: usize, to: usize) {
+        if from < to {
+            let mut a = a.tail_mut(from * stride + k);
+            R::rotate_two_rows([&mut *a.re, &mut *a.im], stride, to - from, self.c, [self.s.re, self.s.im]);
+        }
+    }
+
+    /// Multiplies columns `k` and `k + 1` by the rotation's inverse on the right, in the first `rows` rows.
+    fn rotate_columns(&self, a: &mut ViewMut<R>, stride: usize, k: usize, rows: usize) {
+        let mut both = a.range_mut(k * stride, (k + 1) * stride + rows);
+        let (re, next_re) = both.re.split_at_mut(stride);
+        let (im, next_im) = both.im.split_at_mut(stride);
+        let s = [self.s.re, -self.s.im];
+        R::rotate_complex([&mut re[..rows], &mut im[..rows]], [next_re, next_im], self.c, s);
+    }
+}
+
+/// The eigenvalue of `[a, b; c, d]` that is closer to `d`.
+fn wilkinson_shift<R: LinalgReal>(a: Number<R>, b: Number<R>, c: Number<R>, d: Number<R>) -> Number<R> {
+    // The products of tiny numbers would lose digits, so this divides all by the largest one's size.
+    let mut size = size_of(a - d);
+    for x in [b, c] {
+        if size_of(x) > size {
+            size = size_of(x);
+        }
+    }
+    if size <= R::tiny() {
+        return d;
+    }
+    let unit = R::one() / size;
+    let product = b.scale(unit) * c.scale(unit);
+    if size_of(product) <= R::tiny() {
+        return d;
+    }
+    let half = (a - d).scale(R::from_f64(0.5) * unit);
+    let root = square_root(half * half + product);
+    // The sign with the larger sum gives the smaller step.
+    let (plus, minus) = (half + root, half - root);
+    let sum = if plus.square() >= minus.square() { plus } else { minus };
+    d - (product * sum.inverse()).scale(size)
+}
+
+fn square_root<R: LinalgReal>(z: Number<R>) -> Number<R> {
+    let size = z.square().sqrt();
+    if size == R::zero() {
+        return zero();
+    }
+    let half = R::from_f64(0.5);
+    let large = ((size + z.re.abs()) * half).sqrt();
+    let small = z.im.abs() * half / large;
+    let (re, im) = if z.re >= R::zero() { (large, small) } else { (small, large) };
+    Number { re, im: if z.im < R::zero() { -im } else { im } }
+}
+
+/// Takes all of the `m` by `m` Hessenberg matrix `t` to its triangular form, and multiplies `v` by the same unitary matrix.
+fn single_shift<R: LinalgReal>(m: usize, t: &mut Numbers<R>, v: &mut Numbers<R>) -> Result<(), SvdError> {
+    single_shift_within(SWEEPS * m, m, t, v)
+}
+
+fn single_shift_within<R: LinalgReal>(
+    mut sweeps_left: usize,
+    m: usize,
+    t: &mut Numbers<R>,
+    v: &mut Numbers<R>,
+) -> Result<(), SvdError> {
+    let mut last = m - 1;
+    let mut sweeps = 0;
+    while last > 0 {
+        let mut first = last;
+        while first > 0 && !is_negligible(t.view(), m, first) {
+            first -= 1;
+        }
+        if first > 0 {
+            t.view_mut().set((first - 1) * m + first, zero());
+        }
+        if first == last {
+            last -= 1;
+            sweeps = 0;
+            continue;
+        }
+        if sweeps_left == 0 {
+            return Err(SvdError::NoConvergence);
+        }
+        sweeps_left -= 1;
+        sweeps += 1;
+
+        let at = |i: usize, j: usize| t.view().get(j * m + i);
+        let corner = at(last, last);
+        let shift = if sweeps % 10 == 0 {
+            corner + Number::real(size_of(at(last, last - 1)) * R::from_f64(0.75))
+        } else {
+            wilkinson_shift(at(last - 1, last - 1), at(last - 1, last), at(last, last - 1), corner)
+        };
+        for k in first..last {
+            step(m, &mut t.view_mut(), v, m, k, if k == first { Some(shift) } else { None }, last + 1);
+        }
+    }
+    Ok(())
+}
+
+/// Moves a shift one row down, from rows `k - 1` and `k` to `k` and `k + 1`, or starts it at row `k`. The block that it is
+/// in ends before row `end`. The two columns of `v` have zeros from row `v_rows` on.
+fn step<R: LinalgReal>(
+    m: usize,
+    t: &mut ViewMut<R>,
+    v: &mut Numbers<R>,
+    v_rows: usize,
+    k: usize,
+    start_with: Option<Number<R>>,
+    end: usize,
+) {
+    let (x, y) = match start_with {
+        Some(shift) => (t.get(k * m + k) - shift, t.get(k * m + k + 1)),
+        None => (t.get((k - 1) * m + k), t.get((k - 1) * m + k + 1)),
+    };
+    let rotation = Rotation::new(x, y);
+    if start_with.is_none() {
+        t.set((k - 1) * m + k, rotation.r);
+        t.set((k - 1) * m + k + 1, zero());
+    }
+    rotation.rotate_rows(t, m, k, k, m);
+    rotation.rotate_columns(t, m, k, (k + 3).min(end));
+    rotation.rotate_columns(&mut v.view_mut(), m, k, v_rows);
+}
+
+struct Deflated<R> {
+    /// How many eigenvalues at the end are done.
+    found: usize,
+    /// The other eigenvalues of the window, with those closest to its end first.
+    shifts: Vec<Number<R>>,
+}
+
+struct Iteration<'a, R: LinalgReal> {
+    n: usize,
+    h: &'a mut Numbers<R>,
+    z: &'a mut Numbers<R>,
+    space: &'a mut Workspace<R>,
+}
+
+impl<'a, R: LinalgReal> Iteration<'a, R> {
+    /// The rows and columns `start..end`, column by column.
+    fn copy_window(&self, start: usize, end: usize) -> Numbers<R> {
+        let m = end - start;
+        let mut t = Numbers::zeros(m * m, true);
+        for j in 0..m {
+            let from = (start + j) * self.n;
+            t.range_mut(j * m, (j + 1) * m).copy_from(self.h.range(from + start, from + end));
+        }
+        t
+    }
+
+    /// Puts `t` in place of those rows and columns, where `t` is `vᴴ h v`. Multiplies what is right of them by `vᴴ`, and what is
+    /// above and the columns of `z` by `v`.
+    fn replace_window(&mut self, start: usize, end: usize, t: &Numbers<R>, v: &Numbers<R>) {
+        let (n, m) = (self.n, end - start);
+        for j in 0..m {
+            let to = (start + j) * n;
+            self.h.range_mut(to + start, to + end).copy_from(t.range(j * m, (j + 1) * m));
+        }
+
+        if end < n {
+            // Each column's part in these rows is a row of the first factor.
+            let mut v_rows = v.transposed(m, m);
+            v_rows.conjugate();
+            let mut part = Numbers::zeros((n - end) * m, true);
+            for j in 0..n - end {
+                let from = (end + j) * n;
+                let mut old = self.h.range_mut(from + start, from + end);
+                part.range_mut(j * m, (j + 1) * m).copy_from(old.view());
+                old.clear();
+            }
+            let v_rows = Factor::new(v_rows);
+            for Strip { from, to, first, last } in strips(m, v) {
+                let part = part.view().tail(first);
+                let mut out = self.h.tail_mut(end * n + start + from);
+                let v_start = first * m + from;
+                gemm_add(n - end, last - first, to - from, part, m, &v_rows, v_start, m, &mut out, n, self.space);
+            }
+        }
+        multiply_columns(n, start, m, start, self.h, v, self.space);
+        multiply_columns(n, start, m, n, self.z, v, self.space);
+    }
+
+    /// Solves a block that nothing below the diagonal joins to the rest.
+    fn finish(&mut self, start: usize, end: usize) -> Result<(), SvdError> {
+        let m = end - start;
+        let mut t = self.copy_window(start, end);
+        let mut v = identity(m);
+        if m <= SMALL {
+            single_shift(m, &mut t, &mut v)?;
+        } else {
+            decompose(m, &mut t, &mut v, self.space)?;
+        }
+        self.replace_window(start, end, &t, &v);
+        Ok(())
+    }
+
+    /// Aggressive early deflation, as in LAPACK's `zlaqr2`, for the block `start..end`.
+    ///
+    /// Once the window's own triangular form is taken, the only numbers left of its diagonal come from the one number that
+    /// joined it to the rest. An eigenvalue is done if its number there is negligible.
+    fn deflate(&mut self, start: usize, end: usize, window: usize) -> Result<Deflated<R>, SvdError> {
+        let n = self.n;
+        let m = window.min(end - start - 1);
+        let first = end - m;
+        let joint = self.h.view().get((first - 1) * n + first);
+        let mut t = self.copy_window(first, end);
+        let mut v = identity(m);
+        single_shift(m, &mut t, &mut v)?;
+
+        let (mut kept, mut left) = (m, 0);
+        while left < kept {
+            let k = kept - 1;
+            let value = size_of(t.view().get(k * m + k));
+            let near = if value == R::zero() { size_of(joint) } else { value };
+            let beside = size_of(joint) * size_of(v.view().get(k * m));
+            if is_small(beside, near) {
+                kept -= 1;
+            } else {
+                // Move it to the front, and look at the next one.
+                for i in (left..k).rev() {
+                    swap(m, &mut t, &mut v, i);
+                }
+                left += 1;
+            }
+        }
+        let found = m - kept;
+        let shifts = (0..kept).rev().map(|k| t.view().get(k * m + k)).collect();
+        if found == 0 {
+            return Ok(Deflated { found, shifts });
+        }
+
+        let mut new_joint = zero();
+        if kept > 0 {
+            if kept > 1 {
+                reflect_spike(m, kept, &mut t, &mut v);
+            }
+            new_joint = joint * v.view().get(0).conj();
+        }
+        self.h.view_mut().set((first - 1) * n + first, new_joint);
+        self.replace_window(first, end, &t, &v);
+        Ok(Deflated { found, shifts })
+    }
+
+    /// Chases the shifts through the block `start..end`, two rows apart.
+    fn sweep(&mut self, start: usize, end: usize, shifts: &[Number<R>]) {
+        let count = shifts.len();
+        let width = 4 * count + 3;
+        // For each shift, the row where its next step is. The first ones are ahead.
+        let mut next = vec![start; count];
+        let mut done = 0;
+        while done < count {
+            let trailing = next[count - 1];
+            let from = if trailing == start { start } else { trailing - 1 };
+            let to = (from + width).min(end);
+            let m = to - from;
+            let mut t = self.copy_window(from, to);
+            let mut v = identity(m);
+            for i in done..count {
+                // A step at row k changes the rows up to k + 2, so it has to stay two rows behind the shift ahead.
+                let mut limit = if to == end { end - 1 } else { to - 2 };
+                if i > 0 && next[i - 1] < end - 1 {
+                    limit = limit.min(next[i - 1].saturating_sub(2));
+                }
+                while next[i] < limit {
+                    let k = next[i];
+                    let start_with = if k == start { Some(shifts[i]) } else { None };
+                    // Each shift before this one has added one more number below the diagonal.
+                    let v_rows = (k - from + 2 + i).min(m);
+                    step(m, &mut t.view_mut(), &mut v, v_rows, k - from, start_with, m);
+                    next[i] += 1;
+                }
+            }
+            while done < count && next[done] == end - 1 {
+                done += 1;
+            }
+            self.replace_window(from, to, &t, &v);
+        }
+    }
+}
+
+/// Multiplies the first `rows` rows of the columns `start..start + m` of `a` by `v` on the right.
+fn multiply_columns<R: LinalgReal>(
+    n: usize,
+    start: usize,
+    m: usize,
+    rows: usize,
+    a: &mut Numbers<R>,
+    v: &Numbers<R>,
+    space: &mut Workspace<R>,
+) {
+    if rows == 0 {
+        return;
+    }
+    let mut old = Factor::zeros(m * rows, true);
+    for j in 0..m {
+        let mut column = a.range_mut((start + j) * n, (start + j) * n + rows);
+        old.numbers.range_mut(j * rows, (j + 1) * rows).copy_from(column.view());
+        column.clear();
+    }
+    old.update(m * rows);
+    for Strip { from, to, first, last } in strips(m, v) {
+        let v = v.tail(from * m + first);
+        let mut out = a.tail_mut((start + from) * n);
+        gemm_add(to - from, last - first, rows, v, m, &old, first * rows, rows, &mut out, n, space);
+    }
+}
+
+/// The columns `from..to` of a matrix, whose numbers outside the rows `first..last` are zeros.
+struct Strip {
+    from: usize,
+    to: usize,
+    first: usize,
+    last: usize,
+}
+
+/// Cuts a product of rotations into strips. After a sweep, about 2 in 5 of its numbers are zeros, in two corners.
+fn strips<R: LinalgReal>(m: usize, v: &Numbers<R>) -> Vec<Strip> {
+    // Full tiles of the matrix product. For a small product, more strips cost more than the zeros do.
+    let width = if m < 160 { m } else { m.div_ceil(4).next_multiple_of(24) };
+    let mut strips = Vec::new();
+    let mut from = 0;
+    while from < m {
+        let to = (from + width).min(m);
+        let (mut first, mut last) = (m, 0);
+        for j in from..to {
+            let column = v.range(j * m, (j + 1) * m);
+            let is_nonzero = |i: usize| column.get(i) != zero();
+            let mut i = 0;
+            while i < first && !is_nonzero(i) {
+                i += 1;
+            }
+            first = first.min(i);
+            let mut i = m;
+            while i > last && !is_nonzero(i - 1) {
+                i -= 1;
+            }
+            last = last.max(i);
+        }
+        strips.push(Strip { from, to, first, last });
+        from = to;
+    }
+    strips
+}
+
+fn identity<R: LinalgReal>(m: usize) -> Numbers<R> {
+    let mut v = Numbers::zeros(m * m, true);
+    for i in 0..m {
+        v.re[i * m + i] = <R as Scalar>::one();
+    }
+    v
+}
+
+/// Exchanges the eigenvalues in rows `k` and `k + 1` of a triangular matrix, by a rotation.
+fn swap<R: LinalgReal>(m: usize, t: &mut Numbers<R>, v: &mut Numbers<R>, k: usize) {
+    let (first, second) = (t.view().get(k * m + k), t.view().get((k + 1) * m + k + 1));
+    let beside = t.view().get((k + 1) * m + k);
+    let rotation = Rotation::new(beside, second - first);
+    let mut t = t.view_mut();
+    rotation.rotate_rows(&mut t, m, k, k + 2, m);
+    if k > 0 {
+        rotation.rotate_columns(&mut t, m, k, k);
+    }
+    // The number beside them stays the same.
+    t.set(k * m + k, second);
+    t.set((k + 1) * m + k + 1, first);
+    rotation.rotate_columns(&mut v.view_mut(), m, k, m);
+}
+
+/// Makes the first `kept` rows and columns of the window Hessenberg again. The numbers that join them to the rest are the
+/// conjugates of the first row of `v`, times one number, and only the first of them may stay.
+fn reflect_spike<R: LinalgReal>(m: usize, kept: usize, t: &mut Numbers<R>, v: &mut Numbers<R>) {
+    let mut work = Numbers::zeros(m, true);
+    let mut x = Numbers::zeros(m, true);
+    let mut spike = x.range_mut(0, kept);
+    for j in 0..kept {
+        spike.set(j, v.view().get(j * m).conj());
+    }
+    let (_, tau) = reflect(&mut spike);
+    multiply_both(m, kept, 0, 0, spike.view(), tau, t, v, &mut work);
+    for k in 0..kept.saturating_sub(2) {
+        let mut spike = x.range_mut(0, kept - k - 1);
+        spike.copy_from(t.range(k * m + k + 1, k * m + kept));
+        let (value, tau) = reflect(&mut spike);
+        t.range_mut(k * m + k + 1, k * m + kept).clear();
+        t.view_mut().set(k * m + k + 1, Number::real(value));
+        multiply_both(m, kept, k + 1, k + 1, spike.view(), tau, t, v, &mut work);
+    }
+}
+
+/// Applies a reflector that starts in row `top` to `t` from both sides, and to `v` from the right. From the left, it leaves
+/// out the columns before `from`.
+fn multiply_both<R: LinalgReal>(
+    m: usize,
+    kept: usize,
+    top: usize,
+    from: usize,
+    x: View<R>,
+    tau: Number<R>,
+    t: &mut Numbers<R>,
+    v: &mut Numbers<R>,
+    work: &mut Numbers<R>,
+) {
+    reflect_columns(x, tau.conj(), &mut t.tail_mut(from * m + top), m, m - from);
+    reflect_rows(x, tau, &mut t.tail_mut(top * m), m, kept, work);
+    reflect_rows(x, tau, &mut v.tail_mut(top * m), m, m, work);
+}
+
+#[cfg(test)]
+mod tests;

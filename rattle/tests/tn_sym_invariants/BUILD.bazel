@@ -1,0 +1,21 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# A port of crates/tn-sym/tests/invariants.rs, which needs proptest.
+rattle_library(
+    name = "tn_sym_invariants",
+    proved = False,
+    deps = [
+        "//tn_core",
+        "//tn_sym",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "tn_sym_invariants_test",
+    size = "small",
+    crate = ":tn_sym_invariants",
+    o3 = True,
+    proved = False,
+    whole_program = True,
+)

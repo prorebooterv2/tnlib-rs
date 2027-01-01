@@ -1,0 +1,173 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use with_elements
+from Rattle.core.specs.Traits.Cmp use IsAtMost, IsSorted, nat_cmp
+from Rattle.tn_mpo_plan.crate.needs use
+    assign-loop-term-preserved-goal, lay_out-loop-route-init-goal, plan-assign-routes-requires-goal,
+    plan-lay_out-steps-requires-clause-below-goal, plan-lay_out-steps-requires-clause-pairs-goal,
+    plan-returns-clause-channels-goal, plan-returns-clause-inside-goal,
+    plan-returns-clause-paths-goal, plan-known-8, sorted_pairs-returns-clause-rises-goal
+from Rattle.tn_mpo_plan.specs use
+    Assigned, Each, Fits, Inside, IsPair, Rising, all_steps_of, idle, most_crossing, pairs, paths,
+    singles, term_of, words
+from Rattle.tn_mpo_plan.types use Route, Term
+from native.List use get_elem?, get_or, length, set
+from std.List use List, Perm, Permᴰ, [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+pub mod Ways
+pub mod Paths
+pub mod Channels
+pub mod Terms
+from Rattle.tn_mpo_plan.crate.proofs.Channels use before-it, fresh, none-assigned, reuse
+from Rattle.tn_mpo_plan.crate.proofs.Paths use all-append, each-map
+from Rattle.tn_mpo_plan.crate.proofs.Terms use
+    Finished, finished-channels, finished-inside, finished-paths, two-sites
+
+pub sorted-rises : (terms : List Term) → IsSorted (λ x y. nat_cmp x.span.first y.span.first) terms → Rising terms
+sorted-rises [] _ = tt
+sorted-rises (term ∷ rest) sorted =
+    (each rest (λ j y found. at_most term y (sorted 0 (suc j) term y omega refl found)),
+      sorted-rises rest λ i j x y less one other. sorted (suc i) (suc j) x y omega one other)
+  where
+    at_most : (x y : Term) → IsAtMost (λ x y. nat_cmp x.span.first y.span.first) x y
+        → x.span.first ≤ y.span.first
+    at_most x y most = grind
+
+    each : {P : Term → Type 0} (list : List Term) → ((j : ℕ) (y : Term) → get_elem? list j ≡ some y → P y)
+        → Each P list
+    each [] _ = tt
+    each (y ∷ list) all = (all 0 y refl, each list λ j. all (suc j))
+
+pub ruleset default_tactic = (with_elements, append-nil, append_assoc, none-assigned)
+
+pub sorted_pairs-returns-clause-rises {𝓁} : sorted_pairs-returns-clause-rises-goal {𝓁}
+sorted_pairs-returns-clause-rises known =
+    let same : known.deref_mut.result.new ≡ known.borrow-deref_mut.new = grind_qf
+    in sorted-rises _ (subst (IsSorted (λ x y. nat_cmp x.span.first y.span.first)) same
+      (known.sort_by_key.ensures.sorts (λ term. term.span.first) λ _ _ _ _ _ gives. grind_qf only gives).0)
+
+pub plan-assign-routes-requires {𝓁} : plan-assign-routes-requires-goal {𝓁}
+plan-assign-routes-requires known =
+    let same : known.sorted_pairs-pairs.result ≡ known.deref.result.now = grind_qf
+    in let fits : Fits known.args.sites known.args.spans.now = known.fit.ensures.value.0 known.if-not-fit.is
+    in (subst Rising same known.sorted_pairs-pairs.ensures.rises,
+      subst (Each IsPair) same (two-sites known.args.sites known.args.spans.now _ fits
+        known.sorted_pairs-pairs.ensures.moves))
+
+pub plan-lay_out-steps-requires-clause-pairs {𝓁} : plan-lay_out-steps-requires-clause-pairs-goal {𝓁}
+plan-lay_out-steps-requires-clause-pairs known =
+    let same : known.sorted_pairs-pairs.result ≡ map term_of known.deref-2.result.now = grind_qf
+    in let fits : Fits known.args.sites known.args.spans.now = known.fit.ensures.value.0 known.if-not-fit.is
+    in subst (Each IsPair) same (two-sites known.args.sites known.args.spans.now _ fits
+      known.sorted_pairs-pairs.ensures.moves)
+
+pub plan-lay_out-steps-requires-clause-below {𝓁} : plan-lay_out-steps-requires-clause-below-goal {𝓁}
+plan-lay_out-steps-requires-clause-below known =
+    let it = known.assign-routes.ensures.assigned
+    in let same : known.assign-routes.result.0 ≡ known.deref-2.result.now = grind_qf
+    in subst (Each (λ route. suc route.channel < known.assign-routes.result.1 + 1)) same
+      (each-map known.assign-routes.result.0 (λ route less. let long = it.1 in omega) it.2.below)
+
+moved : (routes : List Route) (route : Route) (rest : List Term)
+    → map term_of (routes ++ (route ∷ [])) ++ rest ≡ map term_of routes ++ (term_of route ∷ rest)
+moved [] _ _ = refl
+moved (it ∷ routes) route rest = ap (λ list. term_of it ∷ list) (moved routes route rest)
+
+pub assign-loop-term-preserved {𝓁} : assign-loop-term-preserved-goal {𝓁}
+assign-loop-term-preserved known =
+    let term : Term = known.in-Some.field-0.now
+    in let rest : List Term = known.borrow-next.new
+    in let old = known.loop-term.invariant
+    in let split : known.loop-term.term-iterator ≡ term ∷ rest = grind_qf
+    in let all : map term_of known.loop-term.routes ++ (term ∷ rest) ≡ known.args.pairs.now =
+      ap (λ it. map term_of known.loop-term.routes ++ it) (sym split) ∙ old.0
+    in let two : Each IsPair (term ∷ rest) = subst (Each IsPair) split old.2
+    in let before : Each (λ it. it.span.first ≤ term.span.first) known.loop-term.routes =
+      before-it known.loop-term.routes term rest (subst Rising (sym all) known.requires.0)
+    in let route : Route =
+      record { index = term.index; span = term.span; channel = known.free_channel-channel.result }
+    in let free_is : known.deref.result.now ≡ known.loop-term.free = grind_qf
+    in let pushed : known.borrow-push-2.new ≡ known.loop-term.routes ++ (route ∷ []) = known.push-2.ensures.value
+    in let here : Assigned (known.loop-term.routes ++ (route ∷ [])) known.if-channel-len.free =
+      elim known.if-channel-len.branch [
+        inl way ↦ 
+          let set_to : known.if-channel-len.free
+                ≡ set known.loop-term.free route.channel route.span.last = grind_qf
+          in let small : route.channel < length known.loop-term.free = grind_qf
+          in let is_free : get_or known.loop-term.free route.channel 0 ≤ route.span.first =
+            subst (λ it. route.channel < length it → get_or it route.channel 0 ≤ route.span.first) free_is
+              known.free_channel-channel.ensures.is_free small
+          in subst (Assigned (known.loop-term.routes ++ (route ∷ []))) (sym set_to)
+            (reuse known.loop-term.routes known.loop-term.free route old.1 two.0 before small is_free)
+      | inr way ↦ 
+          let longer : known.if-channel-len.free ≡ known.loop-term.free ++ (route.span.last ∷ []) = grind_qf
+          in let bound : route.channel ≤ length known.loop-term.free =
+            subst (λ it. route.channel ≤ length it) free_is known.free_channel-channel.ensures.bound
+          in let new : route.channel ≡ length known.loop-term.free =
+            let h = way.if-channel-len.is in let g = known.len.ensures.value in omega
+          in let busy : (i : ℕ) → i < length known.loop-term.free
+                → route.span.first < get_or known.loop-term.free i 0 =
+            subst (λ it. route.channel ≡ length it → (i : ℕ) → i < length it → route.span.first < get_or it i 0)
+              free_is known.free_channel-channel.ensures.busy new
+          in subst (Assigned (known.loop-term.routes ++ (route ∷ []))) (sym longer)
+            (fresh known.loop-term.routes known.loop-term.free route old.1 two.0 before new busy)
+      ]
+    in (ap (λ it. map term_of it ++ rest) pushed ∙ moved known.loop-term.routes route rest ∙ all,
+       subst (λ it. Assigned it known.if-channel-len.free) (sym pushed) here, two.1)
+
+pub lay_out-loop-route-init {𝓁} : lay_out-loop-route-init-goal {𝓁}
+lay_out-loop-route-init known =
+    let same : known.into_iter-2.result ≡ known.args.routes.now = grind_qf
+    in let more = all-append known.args.last (singles 0 known.args.spans.now) known.args.routes.now
+    in let ones : known.loop-span.steps
+          ≡ idle known.args.last known.args.sites 0
+            ++ all_steps_of known.args.last (singles 0 known.args.spans.now) =
+      grind_qf (append-nil known.loop-span.steps)
+    in (ap (λ it. it ++ all_steps_of known.args.last known.into_iter-2.result) ones
+        ∙ append_assoc (idle known.args.last known.args.sites 0) _ _
+        ∙ ap (λ it. idle known.args.last known.args.sites 0
+            ++ (all_steps_of known.args.last (singles 0 known.args.spans.now) ++ all_steps_of known.args.last it)) same
+        ∙ ap (λ it. idle known.args.last known.args.sites 0 ++ it) (sym more),
+      subst (λ it. Each IsPair (map term_of it)) (sym same) known.requires.pairs,
+      subst (Each (λ route. suc route.channel < known.args.last)) (sym same) known.requires.below)
+
+-- `plan` has three claims on its result, which follow from the same facts.
+finished {𝓁} : (known : plan-known-8 {𝓁})
+    → Finished known.args.sites known.args.spans.now known.assign-routes.result.1 known.lay_out-steps.result
+finished known =
+    let same : known.assign-routes.result.0 ≡ known.deref-2.result.now = grind_qf
+    in let terms : known.sorted_pairs-pairs.result ≡ map term_of known.assign-routes.result.0 = grind_qf
+    in record {
+      twos = known.assign-routes.result.0;
+      free = known.assign-routes.ensures.assigned.0;
+      fits = known.fit.ensures.value.0 known.if-not-fit.is;
+      moved = subst (Permᴰ (pairs 0 known.args.spans.now)) terms known.sorted_pairs-pairs.ensures.moves;
+      assigned = known.assign-routes.ensures.assigned.2;
+      count = known.assign-routes.ensures.assigned.1;
+      laid_out = known.lay_out-steps.ensures.value
+        ∙ ap (λ it. idle (known.assign-routes.result.1 + 1) known.args.sites 0
+            ++ all_steps_of (known.assign-routes.result.1 + 1) (singles 0 known.args.spans.now ++ it)) (sym same);
+    }
+
+pub plan-returns-clause-paths {𝓁} : plan-returns-clause-paths-goal {𝓁}
+plan-returns-clause-paths known it is =
+    let same : record { channels = known.assign-routes.result.1; steps = known.lay_out-steps.result } ≡ it = grind_qf
+    in subst (λ it. Perm (paths it.steps (it.channels + 1) known.args.sites 0 0)
+        (words known.args.sites 0 known.args.spans.now)) same
+      (finished-paths _ _ _ _ (finished known))
+
+pub plan-returns-clause-channels {𝓁} : plan-returns-clause-channels-goal {𝓁}
+plan-returns-clause-channels known it is =
+    let same : record { channels = known.assign-routes.result.1; steps = known.lay_out-steps.result } ≡ it = grind_qf
+    in subst (λ it. it.channels ≡ most_crossing known.args.sites known.args.spans.now) same
+      (finished-channels _ _ _ _ (finished known))
+
+pub plan-returns-clause-inside {𝓁} : plan-returns-clause-inside-goal {𝓁}
+plan-returns-clause-inside known it is =
+    let same : record { channels = known.assign-routes.result.1; steps = known.lay_out-steps.result } ≡ it = grind_qf
+    in subst (λ it. Inside known.args.sites (it.channels + 2) known.args.spans.now it.steps) same
+      (finished-inside _ _ _ _ (finished known))

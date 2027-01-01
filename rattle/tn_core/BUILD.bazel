@@ -1,0 +1,22 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# TODO(proofs): this crate has no proofs yet.
+rattle_library(
+    name = "tn_core",
+    const_eval = True,  # For einsum's cache.
+    proved = False,
+    deps = [
+        "//num_complex",
+        "@rattle//library/std",
+    ],
+)
+
+# The tests run the code that a release has.
+rattle_test(
+    name = "tn_core_test",
+    size = "medium",
+    crate = ":tn_core",
+    o3 = True,
+    proved = False,
+    whole_program = True,
+)

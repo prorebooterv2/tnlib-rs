@@ -1,0 +1,25 @@
+//! An experimental, unproved Rattle version of the Rust crate `tn-core`: scalars, tensors, contractions and einsum.
+//!
+//! The crate is in the Rust dialect, so a bad index, an overflow or a false `assert!` stops the program. Only
+//! `gemm::real` and `gemm::complex` are plain Rattle, where nothing is checked at run time. They are private, and
+//! `gemm` checks every size before it calls them.
+
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+pub mod scalar;
+pub use scalar::Scalar;
+pub mod error;
+pub mod random;
+pub mod storage;
+pub mod tensor;
+pub use error::TnError;
+pub use tensor::Tensor;
+pub mod gemm;
+pub mod contract;
+pub use contract::{GemmScalar, matmul, tensordot};
+pub mod einsum;
+pub use einsum::{einsum, einsum_cache_contains, einsum_cache_len, einsum_path, path_cost};
+
+#[cfg(test)]
+mod checks;

@@ -1,0 +1,30 @@
+use super::*;
+
+fn values_only(sweeps: usize, d: &mut [f64], e: &mut [f64]) -> Result<(), SvdError> {
+    let (mut none, mut nothing): ([f64; 0], [f64; 0]) = ([], []);
+    iterate_up_to(
+        sweeps,
+        d,
+        e,
+        &mut Rows { numbers: &mut none, stride: 0, first: 0, from: 0, to: 0 },
+        &mut Rows { numbers: &mut nothing, stride: 0, first: 0, from: 0, to: 0 },
+    )
+}
+
+#[test]
+fn too_few_sweeps_are_an_error() {
+    let (mut d, mut e) = (vec![1.0, 2.0, 3.0, 4.0], vec![1.0; 3]);
+    assert_eq!(values_only(0, &mut d, &mut e), Err(SvdError::NoConvergence));
+    let (mut d, mut e) = (vec![1.0, 2.0, 3.0, 4.0], vec![1.0; 3]);
+    assert_eq!(values_only(SWEEPS, &mut d, &mut e), Ok(()));
+}
+
+/// Nothing compares with a NaN as it should, so only the limit stops these.
+#[test]
+fn a_nan_is_an_error_and_not_a_hang() {
+    for at in 0..5 {
+        let mut e = vec![1.0; 5];
+        e[at] = f64::NAN;
+        assert_eq!(values_only(SWEEPS, &mut vec![1.0; 6], &mut e), Err(SvdError::NoConvergence));
+    }
+}

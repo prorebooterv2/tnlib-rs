@@ -1,0 +1,29 @@
+//! An experimental, unproved Rattle version of the Rust crate `tn-linalg`: `svd`, `qr`, `eigh`, `eig`,
+//! truncation and the iterative solvers.
+//!
+//! The crate is in the Rust dialect, so a bad index, an overflow or a false `assert!` stops the program. Only
+//! `kernels` is plain Rattle, where nothing is checked at run time. It is private, and its functions are called only
+//! through `scalar` and `svd::checked`, which check every length.
+
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+mod eig;
+mod eigh;
+pub mod facade;
+pub mod iterative;
+mod kernels;
+mod numbers;
+mod qr;
+mod reflect;
+pub mod scalar;
+mod svd;
+#[cfg(test)]
+mod testing;
+pub mod threads;
+pub mod truncate;
+pub use facade::{EigResult, EighResult, QrResult, SvdResult, TruncatedSvd, eig, eigh, qr, svd, svd_truncated};
+pub use iterative::{EigResultIter, GroundResult, KrylovVector, LinearOp};
+pub use iterative::{arnoldi_dominant, gmres, lanczos_expm, lanczos_ground};
+pub use scalar::LinalgScalar;
+pub use truncate::{Truncation, TruncationSpec, truncate_spectrum};

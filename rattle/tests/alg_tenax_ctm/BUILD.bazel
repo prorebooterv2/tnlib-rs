@@ -1,0 +1,21 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# src/lib.rs is a link to the Rust crate's test, which this compiles as it is.
+rattle_library(
+    name = "alg_tenax_ctm",
+    proved = False,
+    deps = [
+        "//tn_alg",
+        "//tn_core",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "alg_tenax_ctm_test",
+    size = "small",
+    crate = ":alg_tenax_ctm",
+    o3 = True,
+    proved = False,
+    whole_program = True,
+)

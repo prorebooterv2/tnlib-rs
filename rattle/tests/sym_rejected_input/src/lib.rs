@@ -1,0 +1,1 @@
+../../../../crates/tn-sym/tests/rejected_input.rs

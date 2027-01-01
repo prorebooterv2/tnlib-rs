@@ -1,0 +1,76 @@
+//! The Rust crate's tests, with their tolerances.
+
+use super::*;
+use tn_core::matmul;
+
+const CHAIN: &str = "\n# a comment\nA: i, j\nB: j, k\nTOUT: i, k\n";
+
+#[test]
+fn parse_basic_topology() {
+    let spec = parse_netfile(CHAIN).unwrap();
+    assert_eq!(spec.tensors.len(), 2);
+    assert_eq!(spec.tensors[0].0, "A");
+    assert_eq!(spec.tensors[0].1, vec!["i".to_string(), "j".to_string()]);
+    assert_eq!(spec.tout, Some(vec!["i".to_string(), "k".to_string()]));
+    assert!(spec.order.is_none());
+}
+
+#[test]
+fn parse_tout_variants_and_cytnx_semicolon() {
+    assert_eq!(parse_netfile("A: i, j\nB: j, k").unwrap().tout, None);
+    assert_eq!(parse_netfile("A: i\nB: i\nTOUT:").unwrap().tout, Some(vec![]));
+    let spec = parse_netfile("A: i, j\nB: j, k\nTOUT: i; k").unwrap();
+    assert_eq!(spec.tout, Some(vec!["i".to_string(), "k".to_string()]));
+}
+
+#[test]
+fn parse_order_and_errors() {
+    let spec = parse_netfile("A: i, j\nB: j, k\nORDER: (A, B)").unwrap();
+    assert_eq!(spec.order.as_deref(), Some("(A, B)"));
+    assert!(parse_netfile("A: i, j\nB: j, k\nORDER: (A, C)").is_err());
+    assert!(parse_netfile("A: i\nA: j").is_err());
+    assert!(parse_netfile("A: x\nB: x\nC: x").is_err());
+    assert!(parse_netfile("A i j").is_err());
+}
+
+#[test]
+fn blueprint_end_to_end_matmul_with_tout_permutation() {
+    let a = Tensor::from_vec(vec![1.0f64, 2.0, 3.0, 4.0, 5.0, 6.0], &[2, 3]).unwrap();
+    let b = Tensor::from_vec((0..12).map(|x| x as f64).collect(), &[3, 4]).unwrap();
+
+    let mut bp = NetworkBlueprint::new(CHAIN).unwrap();
+    assert_eq!(bp.tensor_names(), vec!["A", "B"]);
+    bp.put_tensor("A", a.clone()).unwrap();
+    bp.put_tensor("B", b.clone()).unwrap();
+    let out = bp.launch().unwrap();
+    let m = matmul(&a, &b).unwrap();
+    assert!((&m - out.tensor()).norm() < 1e-12);
+
+    let mut bp2 = NetworkBlueprint::new("A: i, j\nB: j, k\nTOUT: k, i").unwrap();
+    bp2.put_tensor("A", a.clone()).unwrap();
+    bp2.put_tensor("B", b.clone()).unwrap();
+    let out2 = bp2.launch().unwrap();
+    assert_eq!(out2.tensor().shape(), &[4, 2]);
+    assert!((&m.t().contiguous() - out2.tensor()).norm() < 1e-12);
+
+    let mut bp3 = NetworkBlueprint::new("A: i, j\nB: j, k\nTOUT: i, k\nORDER: (A, B)").unwrap();
+    bp3.put_tensor("A", a.clone()).unwrap();
+    bp3.put_tensor("B", b).unwrap();
+    assert!((out.tensor() - bp3.launch().unwrap().tensor()).norm() < 1e-12);
+}
+
+#[test]
+fn blueprint_scalar_output_and_slot_errors() {
+    let v = Tensor::from_vec(vec![1.0f64, 2.0], &[2]).unwrap();
+    let w = Tensor::from_vec(vec![10.0f64, 20.0], &[2]).unwrap();
+    let mut bp = NetworkBlueprint::new("V: i\nW: i\nTOUT:").unwrap();
+    bp.put_tensor("V", v.clone()).unwrap();
+    assert!(bp.launch().is_err());
+    bp.put_tensor("W", w).unwrap();
+    let out = bp.launch().unwrap();
+    assert_eq!(out.tensor().get(&[]), Some(50.0));
+
+    assert!(bp.put_tensor("X", v.clone()).is_err());
+    let mut bp2 = NetworkBlueprint::new("V: i, j\nW: j\nTOUT: i").unwrap();
+    assert!(bp2.put_tensor("V", v).is_err());
+}

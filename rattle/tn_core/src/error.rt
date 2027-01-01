@@ -1,0 +1,45 @@
+//! The error type of all the operations.
+
+use std::fmt;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TnError {
+    ShapeMismatch {
+        expected: Vec<usize>,
+        got: Vec<usize>,
+    },
+    InvalidAxes {
+        axes: Vec<usize>,
+        ndim: usize,
+    },
+    LengthMismatch {
+        expected: usize,
+        got: usize,
+    },
+    NotContiguous,
+    /// A solver, such as a decomposition, failed.
+    Backend(String),
+    /// Malformed einsum subscripts.
+    Parse(String),
+}
+
+impl fmt::Display for TnError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TnError::ShapeMismatch { expected, got } => {
+                write!(f, "shape mismatch: expected {expected:?}, got {got:?}")
+            }
+            TnError::InvalidAxes { axes, ndim } => {
+                write!(f, "invalid axes {axes:?} for tensor of rank {ndim}")
+            }
+            TnError::LengthMismatch { expected, got } => {
+                write!(f, "length mismatch: expected {expected}, got {got}")
+            }
+            TnError::NotContiguous => write!(f, "operation requires a contiguous tensor"),
+            TnError::Backend(msg) => write!(f, "backend solver error: {msg}"),
+            TnError::Parse(msg) => write!(f, "einsum parse error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for TnError {}

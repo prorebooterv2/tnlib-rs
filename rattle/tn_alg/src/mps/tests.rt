@@ -1,0 +1,96 @@
+//! The Rust crate's tests, with their tolerances, and one of our own.
+
+use super::*;
+use tn_core::matmul;
+
+#[test]
+fn product_state_dense_is_unit_vector() {
+    let m = Mps::<f64>::product_state(2, &[0, 1, 0]).unwrap();
+    let d = m.to_dense().unwrap();
+    assert_eq!(d.shape(), &[8]);
+    // |0 1 0⟩ has the index 0·4 + 1·2 + 0.
+    assert_eq!(d.get(&[2]), Some(1.0));
+    assert!((d.norm() - 1.0).abs() < 1e-15);
+    assert!((m.norm().unwrap() - 1.0).abs() < 1e-12);
+}
+
+#[test]
+fn overlap_matches_dense_inner_product() {
+    let a = Mps::<f64>::random(4, 2, 3, 11).unwrap();
+    let b = Mps::<f64>::random(4, 2, 3, 12).unwrap();
+    let da = a.to_dense().unwrap();
+    let db = b.to_dense().unwrap();
+    let dense_ip: f64 = da.iter_logical().zip(db.iter_logical()).map(|(x, y)| x * y).sum();
+    let ov = a.overlap(&b).unwrap();
+    assert!((ov - dense_ip).abs() < 1e-10 * (1.0 + dense_ip.abs()));
+    assert!((a.norm().unwrap() - da.norm()).abs() < 1e-10);
+}
+
+#[test]
+fn random_respects_bond_caps() {
+    let m = Mps::<f64>::random(6, 2, 4, 5).unwrap();
+    assert_eq!(m.bond_dims(), vec![2, 4, 4, 4, 2, 1]);
+    assert_eq!(m.site(0).shape(), &[1, 2, 2]);
+}
+
+#[test]
+fn powers_stop_at_the_cap() {
+    assert_eq!(power_up_to(3, 2, 100), 9);
+    assert_eq!(power_up_to(3, 2, 8), 8);
+    assert_eq!(power_up_to(2, 1000, 64), 64);
+    assert_eq!(power_up_to(1, 1000, 64), 1);
+    assert_eq!(power_up_to(0, 1, 64), 0);
+    assert_eq!(power_up_to(2, 3, 0), 0);
+}
+
+fn eye_dev(m: &Tensor<f64>) -> f64 {
+    let k = m.shape()[0];
+    let mut dev: f64 = 0.0;
+    for i in 0..k {
+        for j in 0..k {
+            let want = if i == j { 1.0 } else { 0.0 };
+            dev = dev.max((m.get(&[i, j]).unwrap() - want).abs());
+        }
+    }
+    dev
+}
+
+#[test]
+fn left_canonical_isometries_and_state_invariance() {
+    let mut m = Mps::<f64>::random(5, 2, 4, 21).unwrap();
+    let before = m.to_dense().unwrap();
+    m.canonicalize_left().unwrap();
+    for k in 0..4 {
+        let s = m.site(k);
+        let (dl, d, dr) = (s.shape()[0], s.shape()[1], s.shape()[2]);
+        let a = s.reshape(&[dl * d, dr]).unwrap();
+        let aa = matmul(&a.conj().t().contiguous(), &a).unwrap();
+        assert!(eye_dev(&aa) < 1e-12, "site {k} not left-isometric");
+    }
+    let after = m.to_dense().unwrap();
+    assert!((&before - &after).norm() < 1e-11 * (1.0 + before.norm()));
+}
+
+#[test]
+fn right_canonical_isometries_and_state_invariance() {
+    let mut m = Mps::<f64>::random(5, 2, 4, 22).unwrap();
+    let before = m.to_dense().unwrap();
+    m.canonicalize_right().unwrap();
+    for k in 1..5 {
+        let s = m.site(k);
+        let (dl, d, dr) = (s.shape()[0], s.shape()[1], s.shape()[2]);
+        let b = s.reshape(&[dl, d * dr]).unwrap();
+        let bb = matmul(&b, &b.conj().t().contiguous()).unwrap();
+        assert!(eye_dev(&bb) < 1e-12, "site {k} not right-isometric");
+    }
+    let after = m.to_dense().unwrap();
+    assert!((&before - &after).norm() < 1e-11 * (1.0 + before.norm()));
+}
+
+#[test]
+fn normalize_gives_unit_norm() {
+    let mut m = Mps::<f64>::random(4, 2, 3, 23).unwrap();
+    m.normalize().unwrap();
+    assert!((m.norm().unwrap() - 1.0).abs() < 1e-12);
+    assert!((m.to_dense().unwrap().norm() - 1.0).abs() < 1e-12);
+}

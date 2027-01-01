@@ -1,0 +1,60 @@
+//! Operators of a spin 1/2, and the Kronecker product of matrices.
+
+use tn_core::{GemmScalar, Tensor, TnError};
+
+fn matrix(elements: [f64; 4]) -> Tensor<f64> {
+    Tensor::from_vec(elements.to_vec(), &[2, 2]).expect("2 by 2 are 4 elements")
+}
+
+/// The identity.
+pub fn id2() -> Tensor<f64> {
+    matrix([1.0, 0.0, 0.0, 1.0])
+}
+
+/// S^z = diag(1/2, −1/2)
+pub fn sz() -> Tensor<f64> {
+    matrix([0.5, 0.0, 0.0, -0.5])
+}
+
+/// S^+ = |↑⟩⟨↓|
+pub fn sp() -> Tensor<f64> {
+    matrix([0.0, 1.0, 0.0, 0.0])
+}
+
+/// S^− = |↓⟩⟨↑|
+pub fn sm() -> Tensor<f64> {
+    matrix([0.0, 0.0, 1.0, 0.0])
+}
+
+/// S^x = (S^+ + S^−)/2
+pub fn sx() -> Tensor<f64> {
+    matrix([0.0, 0.5, 0.5, 0.0])
+}
+
+/// The Kronecker product, of shape (m·p, n·q) for matrices of shapes (m, n) and (p, q). The left factor's index counts
+/// the most.
+pub fn kron<T: GemmScalar>(a: &Tensor<T>, b: &Tensor<T>) -> Result<Tensor<T>, TnError> {
+    if a.ndim() != 2 || b.ndim() != 2 {
+        return Err(TnError::ShapeMismatch { expected: vec![0, 0], got: a.shape().to_vec() });
+    }
+    let (rows, columns) = (a.shape()[0] * b.shape()[0], a.shape()[1] * b.shape()[1]);
+    let (a_columns, b_columns) = (a.shape()[1], b.shape()[1]);
+    let a: Vec<T> = a.iter_logical().collect();
+    let b: Vec<T> = b.iter_logical().collect();
+    let mut data = Vec::with_capacity(a.len() * b.len());
+    if a_columns > 0 && b_columns > 0 {
+        for a_row in a.chunks(a_columns) {
+            for b_row in b.chunks(b_columns) {
+                for &x in a_row {
+                    for &y in b_row {
+                        data.push(x * y);
+                    }
+                }
+            }
+        }
+    }
+    Tensor::from_vec(data, &[rows, columns])
+}
+
+#[cfg(test)]
+mod tests;

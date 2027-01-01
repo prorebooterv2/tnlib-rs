@@ -1,0 +1,192 @@
+//! Complex numbers, with the formulas of the Rust crate `num-complex` 0.4.
+//!
+//! `sqrt`, `exp`, `/` and the format are adapted from it. README.md has its license. This has only what `tn_core`
+//! needs, under the same names.
+
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use std::fmt;
+use std::iter::{Product, Sum};
+use std::ops::{Add, AddAssign, Div, Mul, MulAssign, Neg, Sub, SubAssign};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Complex<T> {
+    pub re: T,
+    pub im: T,
+}
+
+pub type Complex32 = Complex<f32>;
+pub type Complex64 = Complex<f64>;
+
+macro_rules! complex {
+    ($($T:ident)*) => {$(
+        impl Complex<$T> {
+            #[inline]
+            pub const fn new(re: $T, im: $T) -> Self {
+                Complex { re, im }
+            }
+
+            #[inline]
+            pub fn conj(&self) -> Self {
+                Self::new(self.re, -self.im)
+            }
+
+            /// `|z|^2`
+            #[inline]
+            pub fn norm_sqr(&self) -> $T {
+                self.re * self.re + self.im * self.im
+            }
+
+            /// `|z|`
+            pub fn norm(self) -> $T {
+                self.re.hypot(self.im)
+            }
+
+            pub fn arg(self) -> $T {
+                self.im.atan2(self.re)
+            }
+
+            pub fn from_polar(r: $T, theta: $T) -> Self {
+                Self::new(r * theta.cos(), r * theta.sin())
+            }
+
+            pub fn exp(self) -> Self {
+                let (re, mut im) = (self.re, self.im);
+                if re.is_infinite() {
+                    if re < 0.0 {
+                        if !im.is_finite() {
+                            return Self::new(0.0, 0.0);
+                        }
+                    } else if im == 0.0 || !im.is_finite() {
+                        if im.is_infinite() {
+                            im = $T::NAN;
+                        }
+                        return Self::new(re, im);
+                    }
+                } else if re.is_nan() && im == 0.0 {
+                    return self;
+                }
+                Self::from_polar(re.exp(), im)
+            }
+
+            /// The principal root. The branch cut is `(-inf, 0)`, continuous from above.
+            pub fn sqrt(self) -> Self {
+                if self.im == 0.0 {
+                    if !self.re.is_sign_negative() {
+                        return Self::new(self.re.sqrt(), self.im);
+                    }
+                    let im = (-self.re).sqrt();
+                    return Self::new(0.0, if self.im.is_sign_negative() { -im } else { im });
+                }
+                if self.re == 0.0 {
+                    let x = (self.im.abs() / 2.0).sqrt();
+                    return Self::new(x, if self.im.is_sign_negative() { -x } else { x });
+                }
+                Self::from_polar(self.norm().sqrt(), self.arg() / 2.0)
+            }
+        }
+
+        impl Add for Complex<$T> {
+            type Output = Self;
+            #[inline]
+            fn add(self, other: Self) -> Self {
+                Self::new(self.re + other.re, self.im + other.im)
+            }
+        }
+
+        impl Sub for Complex<$T> {
+            type Output = Self;
+            #[inline]
+            fn sub(self, other: Self) -> Self {
+                Self::new(self.re - other.re, self.im - other.im)
+            }
+        }
+
+        impl Mul for Complex<$T> {
+            type Output = Self;
+            #[inline]
+            fn mul(self, other: Self) -> Self {
+                Self::new(
+                    self.re * other.re - self.im * other.im,
+                    self.re * other.im + self.im * other.re,
+                )
+            }
+        }
+
+        impl Div for Complex<$T> {
+            type Output = Self;
+            fn div(self, other: Self) -> Self {
+                let norm = other.norm_sqr();
+                let re = self.re * other.re + self.im * other.im;
+                let im = self.im * other.re - self.re * other.im;
+                Self::new(re / norm, im / norm)
+            }
+        }
+
+        impl Neg for Complex<$T> {
+            type Output = Self;
+            #[inline]
+            fn neg(self) -> Self {
+                Self::new(-self.re, -self.im)
+            }
+        }
+
+        impl AddAssign for Complex<$T> {
+            #[inline]
+            fn add_assign(&mut self, other: Self) {
+                *self = *self + other;
+            }
+        }
+
+        impl SubAssign for Complex<$T> {
+            #[inline]
+            fn sub_assign(&mut self, other: Self) {
+                *self = *self - other;
+            }
+        }
+
+        impl MulAssign for Complex<$T> {
+            #[inline]
+            fn mul_assign(&mut self, other: Self) {
+                *self = *self * other;
+            }
+        }
+
+        impl Sum for Complex<$T> {
+            fn sum<I: Iterator<Item = Self>>(terms: I) -> Self {
+                let mut total = Self::new(0.0, 0.0);
+                for x in terms {
+                    total += x;
+                }
+                total
+            }
+        }
+
+        impl Product for Complex<$T> {
+            fn product<I: Iterator<Item = Self>>(factors: I) -> Self {
+                let mut total = Self::new(1.0, 0.0);
+                for x in factors {
+                    total *= x;
+                }
+                total
+            }
+        }
+
+        /// `1+2i` and `1-2i`. Of the options, only the precision has an effect.
+        impl fmt::Display for Complex<$T> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                let sign = if self.re < 0.0 { "-" } else { "" };
+                let between = if self.im < 0.0 { "-" } else { "+" };
+                let re = if self.re < 0.0 { 0.0 - self.re } else { self.re };
+                let im = if self.im < 0.0 { 0.0 - self.im } else { self.im };
+                match f.precision() {
+                    Some(digits) => write!(f, "{sign}{re:.digits$}{between}{im:.digits$}i"),
+                    None => write!(f, "{sign}{re}{between}{im}i"),
+                }
+            }
+        }
+    )*};
+}
+
+complex! { f32 f64 }

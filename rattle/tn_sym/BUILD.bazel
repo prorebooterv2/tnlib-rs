@@ -1,0 +1,24 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# TODO(proofs): this crate has no proofs yet.
+rattle_library(
+    name = "tn_sym",
+    proved = False,
+    visibility = ["//visibility:public"],
+    deps = [
+        "//num_complex",
+        "//tn_core",
+        "//tn_linalg",
+        "@rattle//library/std",
+    ],
+)
+
+# The tests run the code that a release has.
+rattle_test(
+    name = "tn_sym_test",
+    size = "small",
+    crate = ":tn_sym",
+    o3 = True,
+    proved = False,
+    whole_program = True,
+)

@@ -1,0 +1,179 @@
+//! Decompositions of tensors, under the names of the Rust crate.
+
+use crate::scalar::{ComplexScalar, LinalgReal, LinalgScalar};
+use crate::{eig as general, eigh as symmetric, qr as triangular, svd as singular};
+use crate::truncate::{Truncation, TruncationSpec, truncate_spectrum};
+use tn_core::scalar::{RealScalar, Scalar};
+use tn_core::{Tensor, TnError};
+
+/// The matrix's sizes.
+fn sizes<T: LinalgScalar>(a: &Tensor<T>) -> Result<(usize, usize), TnError> {
+    if a.ndim() != 2 {
+        return Err(TnError::ShapeMismatch { expected: vec![0, 0], got: a.shape().to_vec() });
+    }
+    Ok((a.shape()[0], a.shape()[1]))
+}
+
+fn is_finite<T: LinalgScalar>(x: T) -> bool {
+    let (re, im) = x.into_parts();
+    re.is_finite() && im.is_finite()
+}
+
+/// The decompositions take all sizes of finite numbers, but the norm of such a matrix can be too large for the type `T` of
+/// the result, which is a real one for singular values and the eigenvalues of `eigh`.
+fn too_large<T: Scalar, A>(what: &str) -> Result<A, TnError> {
+    Err(TnError::Backend(format!("{what}: the result is too large for {}", T::NAME)))
+}
+
+/// The factors, with finite singular values.
+fn singular_factors<T: LinalgScalar>(m: usize, n: usize, a: &[T]) -> Result<singular::Factors<T>, TnError> {
+    let found = singular::decompose(m, n, a).map_err(|e| TnError::Backend(format!("svd: {e:?}")))?;
+    if found.s.iter().all(|x| x.is_finite()) { Ok(found) } else { too_large::<T::Part, _>("svd") }
+}
+
+/// `A = U · diag(S) · Vh`, with `r = min(m, n)`.
+pub struct SvdResult<T: LinalgScalar> {
+    /// (m, r), with orthonormal columns.
+    pub u: Tensor<T>,
+    /// (r,), nonnegative and descending.
+    pub s: Tensor<<T as Scalar>::Real>,
+    /// (r, n), with orthonormal rows.
+    pub vh: Tensor<T>,
+}
+
+/// The thin SVD. As in the Rust crate, a matrix with a NaN or an infinity is a `Backend` error, and so is a singular value
+/// that is too large for the type.
+pub fn svd<T: LinalgScalar>(a: &Tensor<T>) -> Result<SvdResult<T>, TnError> {
+    let (m, n) = sizes(a)?;
+    let r = m.min(n);
+    let a = a.contiguous();
+    let a = a.contiguous_slice().expect("contiguous() is canonical");
+    let singular::Factors { u, s, vh } = singular_factors(m, n, a)?;
+    Ok(SvdResult {
+        u: Tensor::from_vec(u, &[m, r])?,
+        s: Tensor::from_vec(T::into_reals(s), &[r])?,
+        vh: Tensor::from_vec(vh, &[r, n])?,
+    })
+}
+
+/// What is left of an SVD, with `k` singular values kept.
+pub struct TruncatedSvd<T: LinalgScalar> {
+    /// (m, k)
+    pub u: Tensor<T>,
+    /// (k,), divided by their sum if that was asked for.
+    pub s: Tensor<<T as Scalar>::Real>,
+    /// (k, n)
+    pub vh: Tensor<T>,
+    /// All singular values, descending, and never divided.
+    pub s_full: Tensor<<T as Scalar>::Real>,
+    /// The 2-norm of the dropped values, relative to that of all.
+    pub truncation_err: f64,
+}
+
+/// The thin SVD, truncated by the rules of `truncate_spectrum`.
+pub fn svd_truncated<T: LinalgScalar>(a: &Tensor<T>, spec: &TruncationSpec) -> Result<TruncatedSvd<T>, TnError> {
+    let (m, n) = sizes(a)?;
+    let r = m.min(n);
+    let a = a.contiguous();
+    let a = a.contiguous_slice().expect("contiguous() is canonical");
+    let singular::Factors { u, s, vh } = singular_factors(m, n, a)?;
+    let values: Vec<f64> = s.iter().map(|x| x.to_f64()).collect();
+    let Truncation { n_keep: k, truncation_err } = truncate_spectrum(&values, spec);
+
+    let mut first_columns = Vec::with_capacity(m * k);
+    for i in 0..m {
+        first_columns.extend_from_slice(&u[i * r..i * r + k]);
+    }
+    let sum: f64 = values[..k].iter().sum();
+    let divisor = if spec.normalize && sum > 0.0 { sum } else { 1.0 };
+    let kept = values[..k].iter().map(|x| <T::Part as RealScalar>::from_f64(x / divisor)).collect();
+    Ok(TruncatedSvd {
+        u: Tensor::from_vec(first_columns, &[m, k])?,
+        s: Tensor::from_vec(T::into_reals(kept), &[k])?,
+        vh: Tensor::from_vec(vh[..k * n].to_vec(), &[k, n])?,
+        s_full: Tensor::from_vec(T::into_reals(s), &[r])?,
+        truncation_err,
+    })
+}
+
+/// `A = Q · R`, with `k = min(m, n)`.
+pub struct QrResult<T: LinalgScalar> {
+    /// (m, k), with orthonormal columns.
+    pub q: Tensor<T>,
+    /// (k, n), upper trapezoidal, with a real diagonal.
+    pub r: Tensor<T>,
+}
+
+/// The thin QR decomposition, by Householder reflectors. As in the Rust crate, a NaN or an infinity spreads to the factors,
+/// but if a finite matrix has an R that is too large for the type, that is a `Backend` error.
+pub fn qr<T: LinalgScalar>(a: &Tensor<T>) -> Result<QrResult<T>, TnError> {
+    let (m, n) = sizes(a)?;
+    let k = m.min(n);
+    let a = a.contiguous();
+    let a = a.contiguous_slice().expect("contiguous() is canonical");
+    let triangular::Factors { q, r } = triangular::decompose(m, n, a);
+    if !r.iter().all(|&x| is_finite(x)) && a.iter().all(|&x| is_finite(x)) {
+        return too_large::<T, _>("qr");
+    }
+    Ok(QrResult { q: Tensor::from_vec(q, &[m, k])?, r: Tensor::from_vec(r, &[k, n])? })
+}
+
+/// `A = V · diag(values) · Vᴴ`
+pub struct EighResult<T: LinalgScalar> {
+    /// (n,), ascending.
+    pub values: Tensor<<T as Scalar>::Real>,
+    /// (n, n), with eigenvector `k` in column `k`.
+    pub vectors: Tensor<T>,
+}
+
+/// The eigendecomposition of a symmetric or Hermitian matrix, of which it reads the lower triangle. A NaN or an infinity
+/// there is a `Backend` error, and so is an eigenvalue that is too large for the type.
+pub fn eigh<T: LinalgScalar>(a: &Tensor<T>) -> Result<EighResult<T>, TnError> {
+    let (m, n) = sizes(a)?;
+    if m != n {
+        return Err(TnError::ShapeMismatch { expected: vec![m, m], got: a.shape().to_vec() });
+    }
+    let a = a.contiguous();
+    let a = a.contiguous_slice().expect("contiguous() is canonical");
+    let symmetric::Factors { values, vectors } = symmetric::decompose(n, a).map_err(|e| {
+        TnError::Backend(match e {
+            singular::SvdError::NotFinite => "eigh: the matrix has a NaN or an infinity".to_string(),
+            e => format!("eigh: {e:?}"),
+        })
+    })?;
+    if !values.iter().all(|x| x.is_finite()) {
+        return too_large::<T::Part, _>("eigh");
+    }
+    Ok(EighResult {
+        values: Tensor::from_vec(T::into_reals(values), &[n])?,
+        vectors: Tensor::from_vec(vectors, &[n, n])?,
+    })
+}
+
+/// `A · V = V · diag(values)`
+pub struct EigResult<T: ComplexScalar> {
+    /// (n,), in no order.
+    pub values: Tensor<T>,
+    /// (n, n), with an eigenvector of norm 1 in each column.
+    pub vectors: Tensor<T>,
+}
+
+/// The eigendecomposition of a general matrix. As in the Rust crate, it has to be complex. A NaN or an infinity is a
+/// `Backend` error, and so is an eigenvalue that is too large for the type.
+pub fn eig<T: ComplexScalar>(a: &Tensor<T>) -> Result<EigResult<T>, TnError> {
+    let (m, n) = sizes(a)?;
+    if m != n {
+        return Err(TnError::ShapeMismatch { expected: vec![m, m], got: a.shape().to_vec() });
+    }
+    let a = a.contiguous();
+    let a = a.contiguous_slice().expect("contiguous() is canonical");
+    let general::Factors { values, vectors } =
+        general::decompose(n, a).map_err(|e| TnError::Backend(format!("eig: {e:?}")))?;
+    if !values.iter().all(|&x| is_finite(x)) {
+        return too_large::<T, _>("eig");
+    }
+    Ok(EigResult { values: Tensor::from_vec(values, &[n])?, vectors: Tensor::from_vec(vectors, &[n, n])? })
+}
+
+#[cfg(test)]
+mod tests;

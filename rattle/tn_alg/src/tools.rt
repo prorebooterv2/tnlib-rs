@@ -1,0 +1,169 @@
+//! What the algorithms share: numbers, lists of singular values, and the products of a tensor with a diagonal matrix.
+
+use tn_core::scalar::{RealScalar, Scalar};
+use tn_core::{Tensor, TnError};
+use tn_linalg::{LinalgScalar, TruncatedSvd, TruncationSpec, svd_truncated};
+
+/// Most errors here are of this kind, as in the Rust crate.
+pub fn refuse<A>(why: impl Into<String>) -> Result<A, TnError> {
+    Err(TnError::Parse(why.into()))
+}
+
+/// The scalar for a real number.
+pub fn number<T: LinalgScalar>(x: f64) -> T {
+    T::from_parts(<T::Part as RealScalar>::from_f64(x), <T::Part as Scalar>::zero())
+}
+
+/// The real part.
+pub fn real<T: LinalgScalar>(x: T) -> f64 {
+    T::widen(Scalar::real(x))
+}
+
+/// `|x|^2`
+pub fn size_sq<T: LinalgScalar>(x: T) -> f64 {
+    T::widen(Scalar::abs_sq(x))
+}
+
+/// The elements in logical order, in a buffer of their own.
+pub fn elements<T: Scalar>(t: &Tensor<T>) -> &[T] {
+    t.contiguous_slice().expect("only called on what contiguous() gives")
+}
+
+/// The number that a tensor of rank 0 holds.
+pub fn only<T: Scalar>(t: &Tensor<T>) -> T {
+    t.get(&[]).expect("a contraction of all legs has rank 0")
+}
+
+/// The identity matrix.
+pub fn identity<T: LinalgScalar>(n: usize) -> Tensor<T> {
+    let mut data = vec![T::zero(); n * n];
+    for i in 0..n {
+        data[i * n + i] = T::one();
+    }
+    Tensor::from_vec(data, &[n, n]).expect("the length is the shape's")
+}
+
+/// The conjugate transpose of a matrix.
+pub fn adjoint<T: LinalgScalar>(a: &Tensor<T>) -> Tensor<T> {
+    a.t().contiguous().conj()
+}
+
+/// Divides by the Frobenius norm, or by 1e-300 if that is larger.
+pub fn normalized<T: LinalgScalar>(t: &Tensor<T>) -> Tensor<T> {
+    t.scale(number(1.0 / T::widen(t.norm()).max(1e-300)))
+}
+
+/// Singular values divided by their 2-norm, or by 1e-300 if that is larger.
+pub fn unit_spectrum(values: &[f64]) -> Vec<f64> {
+    let total: f64 = values.iter().map(|x| x * x).sum();
+    let norm = total.sqrt().max(1e-300);
+    values.iter().map(|x| x / norm).collect()
+}
+
+/// Multiplies each slice of `t` along `axis` by its number in `weights`, which may have more than are needed.
+pub fn scale_axis<T: LinalgScalar>(t: &Tensor<T>, axis: usize, weights: &[f64]) -> Tensor<T> {
+    let shape = t.shape();
+    let count = shape[axis];
+    let inner: usize = shape[axis + 1..].iter().product();
+    let weights: Vec<T> = weights[..count].iter().map(|&w| number(w)).collect();
+    let t = t.contiguous();
+    let from = elements(&t);
+    let mut data = Vec::with_capacity(from.len());
+    if inner == 1 {
+        for row in from.chunks(count.max(1)) {
+            for (&x, &w) in row.iter().zip(weights.iter()) {
+                data.push(x * w);
+            }
+        }
+    } else if !from.is_empty() {
+        for (i, slice) in from.chunks(inner).enumerate() {
+            let w = weights[i % count];
+            for &x in slice {
+                data.push(x * w);
+            }
+        }
+    }
+    Tensor::from_vec(data, t.shape()).expect("the length is the same")
+}
+
+/// The first `k` rows of a matrix.
+pub fn first_rows<T: LinalgScalar>(a: &Tensor<T>, k: usize) -> Tensor<T> {
+    let (a, n) = (a.contiguous(), a.shape()[1]);
+    Tensor::from_vec(elements(&a)[..k * n].to_vec(), &[k, n]).expect("the length is the shape's")
+}
+
+/// The first `k` columns of a matrix.
+pub fn first_columns<T: LinalgScalar>(a: &Tensor<T>, k: usize) -> Tensor<T> {
+    let (a, m, n) = (a.contiguous(), a.shape()[0], a.shape()[1]);
+    let from = elements(&a);
+    let mut data = Vec::with_capacity(m * k);
+    for i in 0..m {
+        data.extend_from_slice(&from[i * n..i * n + k]);
+    }
+    Tensor::from_vec(data, &[m, k]).expect("the length is the shape's")
+}
+
+/// At most `most` singular values, and at most the relative error `error` if there is one.
+pub fn truncation(most: usize, error: Option<f64>) -> TruncationSpec {
+    TruncationSpec { max_singular_values: Some(most), max_truncation_err: error, normalize: false }
+}
+
+/// A tensor of rank 4 as the product of two of rank 3 and a diagonal matrix between them.
+pub struct Cut<T> {
+    /// (l, p1, k), with orthonormal columns.
+    pub left: Tensor<T>,
+    /// The kept singular values, descending.
+    pub values: Vec<f64>,
+    /// (k, p2, r), with orthonormal rows.
+    pub right: Tensor<T>,
+    /// The 2-norm of the dropped values, relative to that of all.
+    pub truncation_err: f64,
+}
+
+/// Cuts a tensor of rank 4 between its middle legs, by a truncated SVD.
+pub fn cut<T: LinalgScalar>(theta: &Tensor<T>, spec: &TruncationSpec) -> Result<Cut<T>, TnError> {
+    let (l, p1, p2, r) = (theta.shape()[0], theta.shape()[1], theta.shape()[2], theta.shape()[3]);
+    let TruncatedSvd { u, s, vh, truncation_err, .. } = svd_truncated(&theta.reshape(&[l * p1, p2 * r])?, spec)?;
+    let k = s.len();
+    Ok(Cut {
+        left: u.reshape(&[l, p1, k])?,
+        values: s.iter_logical().map(|x| T::widen(x)).collect(),
+        right: vh.reshape(&[k, p2, r])?,
+        truncation_err,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use num_complex::Complex64;
+
+    #[test]
+    fn scale_axis_multiplies_each_slice() {
+        let t = Tensor::<Complex64>::rand_normal(&[3, 4, 2, 5], 1).permute(&[2, 0, 3, 1]).unwrap();
+        let weights = [2.0, -1.0, 0.0, 0.5, 3.0, 7.0];
+        for axis in 0..4 {
+            let scaled = scale_axis(&t, axis, &weights);
+            assert_eq!(scaled.shape(), t.shape());
+            for a in 0..2 {
+                for b in 0..3 {
+                    for c in 0..5 {
+                        for d in 0..4 {
+                            let at = [a, b, c, d];
+                            let w = Complex64::new(weights[at[axis]], 0.0);
+                            assert_eq!(scaled.get(&at).unwrap(), t.get(&at).unwrap() * w);
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(scale_axis(&Tensor::<f64>::zeros(&[2, 0, 3]), 0, &weights).shape(), &[2, 0, 3]);
+        assert_eq!(scale_axis(&Tensor::<f64>::zeros(&[2, 0]), 1, &weights).shape(), &[2, 0]);
+    }
+
+    #[test]
+    #[should_panic]
+    fn scale_axis_refuses_too_few_weights() {
+        scale_axis(&Tensor::<f64>::zeros(&[2, 3]), 1, &[1.0, 1.0]);
+    }
+}

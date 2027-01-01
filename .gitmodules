@@ -1,0 +1,6 @@
+[submodule "Cytnx"]
+	path = Cytnx
+	url = https://github.com/Cytnx-dev/Cytnx.git
+[submodule "tenax"]
+	path = tenax
+	url = https://github.com/tenax-lab/tenax.git

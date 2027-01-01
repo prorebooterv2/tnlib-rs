@@ -1,0 +1,1138 @@
+//! The loops that take the time, apart from the matrix products.
+//!
+//! This is plain Rattle, so nothing is checked at run time. Only `scalar` and `svd::checked` call these, and they check
+//! the lengths. Columns and rows of matrices are contiguous here, and column `j` starts at `j` times the
+//! stride. A complex matrix is two real ones, its real and its imaginary parts.
+
+#![dialect(Rattle)]
+
+macro_rules! kernels {
+    ($($name:ident: $T:ident $lanes:literal, $low:tt $high:tt $steps:expr;)*) => {$(
+        pub mod $name {
+            use std::simd::StdFloat;
+            use std::simd::prelude::*;
+
+            const LANES: usize = $lanes;
+            type Vector = Simd<$T, $lanes>;
+            /// Whether to take a list's last few numbers by `last_lanes`. For three numbers or fewer, one at a time is
+            /// faster, since the load that overlaps the last store has to wait for it.
+            const HAS_MASKED_TAILS: bool = LANES > 4;
+
+            #[inline(always)]
+            fn load(x: &[$T], at: usize) -> Vector {
+                Vector::from_slice(&x[at..at + LANES])
+            }
+
+            #[inline(always)]
+            fn store(x: &mut [$T], at: usize, v: Vector) {
+                v.copy_to_slice(&mut x[at..at + LANES]);
+            }
+
+            /// Ones in the last `count` lanes, for `count <= LANES`, and zeros in the others. The last `count` numbers of a
+            /// list are taken by the vector that ends with it, times this.
+            #[inline(always)]
+            fn last_lanes(count: usize) -> Vector {
+                const STEPS: [$T; 2 * LANES] = $steps;
+                load(&STEPS, count)
+            }
+
+            /// The products of four columns with `x`. All have the length of `x`.
+            #[inline(always)]
+            fn dot4(a0: &[$T], a1: &[$T], a2: &[$T], a3: &[$T], x: &[$T]) -> [$T; 4] {
+                let n = x.len();
+                let zero = Vector::splat(0.0);
+                let (mut s0, mut s1, mut s2, mut s3) = (zero, zero, zero, zero);
+                let (mut t0, mut t1, mut t2, mut t3) = (zero, zero, zero, zero);
+                let mut i = 0;
+                while i + 2 * LANES <= n {
+                    let (x0, x1) = (load(x, i), load(x, i + LANES));
+                    s0 = load(a0, i).mul_add(x0, s0);
+                    t0 = load(a0, i + LANES).mul_add(x1, t0);
+                    s1 = load(a1, i).mul_add(x0, s1);
+                    t1 = load(a1, i + LANES).mul_add(x1, t1);
+                    s2 = load(a2, i).mul_add(x0, s2);
+                    t2 = load(a2, i + LANES).mul_add(x1, t2);
+                    s3 = load(a3, i).mul_add(x0, s3);
+                    t3 = load(a3, i + LANES).mul_add(x1, t3);
+                    i += 2 * LANES;
+                }
+                if i + LANES <= n {
+                    let x0 = load(x, i);
+                    s0 = load(a0, i).mul_add(x0, s0);
+                    s1 = load(a1, i).mul_add(x0, s1);
+                    s2 = load(a2, i).mul_add(x0, s2);
+                    s3 = load(a3, i).mul_add(x0, s3);
+                    i += LANES;
+                }
+                if HAS_MASKED_TAILS && i < n && n >= LANES {
+                    let at = n - LANES;
+                    let x0 = load(x, at) * last_lanes(n - i);
+                    s0 = load(a0, at).mul_add(x0, s0);
+                    s1 = load(a1, at).mul_add(x0, s1);
+                    s2 = load(a2, at).mul_add(x0, s2);
+                    s3 = load(a3, at).mul_add(x0, s3);
+                    i = n;
+                }
+                let mut out = [
+                    (s0 + t0).reduce_sum(),
+                    (s1 + t1).reduce_sum(),
+                    (s2 + t2).reduce_sum(),
+                    (s3 + t3).reduce_sum(),
+                ];
+                while i < n {
+                    out[0] += a0[i] * x[i];
+                    out[1] += a1[i] * x[i];
+                    out[2] += a2[i] * x[i];
+                    out[3] += a3[i] * x[i];
+                    i += 1;
+                }
+                out
+            }
+
+            /// Adds to `y` four columns times the numbers in `c`. All columns have the length of `y`.
+            #[inline(always)]
+            fn axpy4(a0: &[$T], a1: &[$T], a2: &[$T], a3: &[$T], c: [$T; 4], y: &mut [$T]) {
+                let n = y.len();
+                let (c0, c1) = (Vector::splat(c[0]), Vector::splat(c[1]));
+                let (c2, c3) = (Vector::splat(c[2]), Vector::splat(c[3]));
+                let mut i = 0;
+                while i + 2 * LANES <= n {
+                    let (mut y0, mut y1) = (load(y, i), load(y, i + LANES));
+                    y0 = load(a0, i).mul_add(c0, y0);
+                    y1 = load(a0, i + LANES).mul_add(c0, y1);
+                    y0 = load(a1, i).mul_add(c1, y0);
+                    y1 = load(a1, i + LANES).mul_add(c1, y1);
+                    y0 = load(a2, i).mul_add(c2, y0);
+                    y1 = load(a2, i + LANES).mul_add(c2, y1);
+                    y0 = load(a3, i).mul_add(c3, y0);
+                    y1 = load(a3, i + LANES).mul_add(c3, y1);
+                    store(y, i, y0);
+                    store(y, i + LANES, y1);
+                    i += 2 * LANES;
+                }
+                if i + LANES <= n {
+                    let mut y0 = load(y, i);
+                    y0 = load(a0, i).mul_add(c0, y0);
+                    y0 = load(a1, i).mul_add(c1, y0);
+                    y0 = load(a2, i).mul_add(c2, y0);
+                    y0 = load(a3, i).mul_add(c3, y0);
+                    store(y, i, y0);
+                    i += LANES;
+                }
+                if HAS_MASKED_TAILS && i < n && n >= LANES {
+                    let (at, mask) = (n - LANES, last_lanes(n - i));
+                    let mut y0 = load(y, at);
+                    y0 = load(a0, at).mul_add(c0 * mask, y0);
+                    y0 = load(a1, at).mul_add(c1 * mask, y0);
+                    y0 = load(a2, at).mul_add(c2 * mask, y0);
+                    y0 = load(a3, at).mul_add(c3 * mask, y0);
+                    store(y, at, y0);
+                    i = n;
+                }
+                while i < n {
+                    y[i] += a0[i] * c[0] + a1[i] * c[1] + a2[i] * c[2] + a3[i] * c[3];
+                    i += 1;
+                }
+            }
+
+            /// `dot4` with `x` and `axpy4` to `y`, in one pass.
+            #[inline(always)]
+            fn dot_axpy4(
+                a0: &[$T],
+                a1: &[$T],
+                a2: &[$T],
+                a3: &[$T],
+                x: &[$T],
+                c: [$T; 4],
+                y: &mut [$T],
+            ) -> [$T; 4] {
+                let n = x.len();
+                let zero = Vector::splat(0.0);
+                let (mut s0, mut s1, mut s2, mut s3) = (zero, zero, zero, zero);
+                let (mut t0, mut t1, mut t2, mut t3) = (zero, zero, zero, zero);
+                let (c0, c1) = (Vector::splat(c[0]), Vector::splat(c[1]));
+                let (c2, c3) = (Vector::splat(c[2]), Vector::splat(c[3]));
+                let mut i = 0;
+                while i + 2 * LANES <= n {
+                    let (x0, x1) = (load(x, i), load(x, i + LANES));
+                    let (mut y0, mut y1) = (load(y, i), load(y, i + LANES));
+                    let (p, q) = (load(a0, i), load(a0, i + LANES));
+                    s0 = p.mul_add(x0, s0);
+                    t0 = q.mul_add(x1, t0);
+                    y0 = p.mul_add(c0, y0);
+                    y1 = q.mul_add(c0, y1);
+                    let (p, q) = (load(a1, i), load(a1, i + LANES));
+                    s1 = p.mul_add(x0, s1);
+                    t1 = q.mul_add(x1, t1);
+                    y0 = p.mul_add(c1, y0);
+                    y1 = q.mul_add(c1, y1);
+                    let (p, q) = (load(a2, i), load(a2, i + LANES));
+                    s2 = p.mul_add(x0, s2);
+                    t2 = q.mul_add(x1, t2);
+                    y0 = p.mul_add(c2, y0);
+                    y1 = q.mul_add(c2, y1);
+                    let (p, q) = (load(a3, i), load(a3, i + LANES));
+                    s3 = p.mul_add(x0, s3);
+                    t3 = q.mul_add(x1, t3);
+                    y0 = p.mul_add(c3, y0);
+                    y1 = q.mul_add(c3, y1);
+                    store(y, i, y0);
+                    store(y, i + LANES, y1);
+                    i += 2 * LANES;
+                }
+                if i + LANES <= n {
+                    let (x0, mut y0) = (load(x, i), load(y, i));
+                    let (p, q, r, t) = (load(a0, i), load(a1, i), load(a2, i), load(a3, i));
+                    s0 = p.mul_add(x0, s0);
+                    s1 = q.mul_add(x0, s1);
+                    s2 = r.mul_add(x0, s2);
+                    s3 = t.mul_add(x0, s3);
+                    y0 = p.mul_add(c0, y0);
+                    y0 = q.mul_add(c1, y0);
+                    y0 = r.mul_add(c2, y0);
+                    y0 = t.mul_add(c3, y0);
+                    store(y, i, y0);
+                    i += LANES;
+                }
+                if HAS_MASKED_TAILS && i < n && n >= LANES {
+                    let (at, mask) = (n - LANES, last_lanes(n - i));
+                    let x0 = load(x, at);
+                    let (p, q) = (load(a0, at) * mask, load(a1, at) * mask);
+                    let (r, t) = (load(a2, at) * mask, load(a3, at) * mask);
+                    s0 = p.mul_add(x0, s0);
+                    s1 = q.mul_add(x0, s1);
+                    s2 = r.mul_add(x0, s2);
+                    s3 = t.mul_add(x0, s3);
+                    let sum = r.mul_add(c2, t.mul_add(c3, p.mul_add(c0, q.mul_add(c1, load(y, at)))));
+                    store(y, at, sum);
+                    i = n;
+                }
+                let mut out = [
+                    (s0 + t0).reduce_sum(),
+                    (s1 + t1).reduce_sum(),
+                    (s2 + t2).reduce_sum(),
+                    (s3 + t3).reduce_sum(),
+                ];
+                while i < n {
+                    out[0] += a0[i] * x[i];
+                    out[1] += a1[i] * x[i];
+                    out[2] += a2[i] * x[i];
+                    out[3] += a3[i] * x[i];
+                    y[i] += a0[i] * c[0] + a1[i] * c[1] + a2[i] * c[2] + a3[i] * c[3];
+                    i += 1;
+                }
+                out
+            }
+
+            #[inline(always)]
+            fn dot1(a: &[$T], x: &[$T]) -> $T {
+                let n = x.len();
+                let zero = Vector::splat(0.0);
+                let (mut s, mut t, mut u, mut v) = (zero, zero, zero, zero);
+                let mut i = 0;
+                while i + 4 * LANES <= n {
+                    s = load(a, i).mul_add(load(x, i), s);
+                    t = load(a, i + LANES).mul_add(load(x, i + LANES), t);
+                    u = load(a, i + 2 * LANES).mul_add(load(x, i + 2 * LANES), u);
+                    v = load(a, i + 3 * LANES).mul_add(load(x, i + 3 * LANES), v);
+                    i += 4 * LANES;
+                }
+                while i + LANES <= n {
+                    s = load(a, i).mul_add(load(x, i), s);
+                    i += LANES;
+                }
+                let mut sum = ((s + t) + (u + v)).reduce_sum();
+                while i < n {
+                    sum += a[i] * x[i];
+                    i += 1;
+                }
+                sum
+            }
+
+            #[inline(always)]
+            fn axpy1(a: &[$T], c: $T, y: &mut [$T]) {
+                let n = y.len();
+                let cs = Vector::splat(c);
+                let mut i = 0;
+                while i + LANES <= n {
+                    let sum = load(a, i).mul_add(cs, load(y, i));
+                    store(y, i, sum);
+                    i += LANES;
+                }
+                while i < n {
+                    y[i] += a[i] * c;
+                    i += 1;
+                }
+            }
+
+            /// Adds to `out[j]` the product of column `j` of `a` with `x`.
+            #[inline(never)]
+            pub fn columns_dot(a: &[$T], stride: usize, x: &[$T], out: &mut [$T]) {
+                let (n, count) = (x.len(), out.len());
+                let mut j = 0;
+                while j + 4 <= count {
+                    let s = j * stride;
+                    let found = dot4(
+                        &a[s..s + n],
+                        &a[s + stride..s + stride + n],
+                        &a[s + 2 * stride..s + 2 * stride + n],
+                        &a[s + 3 * stride..s + 3 * stride + n],
+                        x,
+                    );
+                    out[j] += found[0];
+                    out[j + 1] += found[1];
+                    out[j + 2] += found[2];
+                    out[j + 3] += found[3];
+                    j += 4;
+                }
+                while j < count {
+                    out[j] += dot1(&a[j * stride..j * stride + n], x);
+                    j += 1;
+                }
+            }
+
+            /// Adds to `y` each column of `a` times its number in `c`.
+            #[inline(never)]
+            pub fn columns_axpy(a: &[$T], stride: usize, c: &[$T], y: &mut [$T]) {
+                let (n, count) = (y.len(), c.len());
+                let mut j = 0;
+                while j + 4 <= count {
+                    let s = j * stride;
+                    axpy4(
+                        &a[s..s + n],
+                        &a[s + stride..s + stride + n],
+                        &a[s + 2 * stride..s + 2 * stride + n],
+                        &a[s + 3 * stride..s + 3 * stride + n],
+                        [c[j], c[j + 1], c[j + 2], c[j + 3]],
+                        y,
+                    );
+                    j += 4;
+                }
+                while j < count {
+                    axpy1(&a[j * stride..j * stride + n], c[j], y);
+                    j += 1;
+                }
+            }
+
+            /// `columns_dot` for complex numbers, which conjugates the columns.
+            #[inline(never)]
+            pub fn columns_dot_complex(a: [&[$T]; 2], stride: usize, x: [&[$T]; 2], out: [&mut [$T]; 2]) {
+                let ([a_re, a_im], [x_re, x_im], [out_re, out_im]) = (a, x, out);
+                let (n, count) = (x_re.len(), out_re.len());
+                let zero = Vector::splat(0.0);
+                let mut j = 0;
+                while j + 4 <= count {
+                    let s = j * stride;
+                    let (a0, b0) = (&a_re[s..s + n], &a_im[s..s + n]);
+                    let s = s + stride;
+                    let (a1, b1) = (&a_re[s..s + n], &a_im[s..s + n]);
+                    let s = s + stride;
+                    let (a2, b2) = (&a_re[s..s + n], &a_im[s..s + n]);
+                    let s = s + stride;
+                    let (a3, b3) = (&a_re[s..s + n], &a_im[s..s + n]);
+                    let (mut r0, mut r1, mut r2, mut r3) = (zero, zero, zero, zero);
+                    let (mut i0, mut i1, mut i2, mut i3) = (zero, zero, zero, zero);
+                    let mut i = 0;
+                    while i + LANES <= n {
+                        let (x, y) = (load(x_re, i), load(x_im, i));
+                        let (p, q) = (load(a0, i), load(b0, i));
+                        r0 = q.mul_add(y, p.mul_add(x, r0));
+                        i0 = (-q).mul_add(x, p.mul_add(y, i0));
+                        let (p, q) = (load(a1, i), load(b1, i));
+                        r1 = q.mul_add(y, p.mul_add(x, r1));
+                        i1 = (-q).mul_add(x, p.mul_add(y, i1));
+                        let (p, q) = (load(a2, i), load(b2, i));
+                        r2 = q.mul_add(y, p.mul_add(x, r2));
+                        i2 = (-q).mul_add(x, p.mul_add(y, i2));
+                        let (p, q) = (load(a3, i), load(b3, i));
+                        r3 = q.mul_add(y, p.mul_add(x, r3));
+                        i3 = (-q).mul_add(x, p.mul_add(y, i3));
+                        i += LANES;
+                    }
+                    if HAS_MASKED_TAILS && i < n && n >= LANES {
+                        let (at, mask) = (n - LANES, last_lanes(n - i));
+                        let (x, y) = (load(x_re, at) * mask, load(x_im, at) * mask);
+                        let (p, q) = (load(a0, at), load(b0, at));
+                        r0 = q.mul_add(y, p.mul_add(x, r0));
+                        i0 = (-q).mul_add(x, p.mul_add(y, i0));
+                        let (p, q) = (load(a1, at), load(b1, at));
+                        r1 = q.mul_add(y, p.mul_add(x, r1));
+                        i1 = (-q).mul_add(x, p.mul_add(y, i1));
+                        let (p, q) = (load(a2, at), load(b2, at));
+                        r2 = q.mul_add(y, p.mul_add(x, r2));
+                        i2 = (-q).mul_add(x, p.mul_add(y, i2));
+                        let (p, q) = (load(a3, at), load(b3, at));
+                        r3 = q.mul_add(y, p.mul_add(x, r3));
+                        i3 = (-q).mul_add(x, p.mul_add(y, i3));
+                        i = n;
+                    }
+                    let mut re = [r0.reduce_sum(), r1.reduce_sum(), r2.reduce_sum(), r3.reduce_sum()];
+                    let mut im = [i0.reduce_sum(), i1.reduce_sum(), i2.reduce_sum(), i3.reduce_sum()];
+                    while i < n {
+                        let (x, y) = (x_re[i], x_im[i]);
+                        re[0] += a0[i] * x + b0[i] * y;
+                        im[0] += a0[i] * y - b0[i] * x;
+                        re[1] += a1[i] * x + b1[i] * y;
+                        im[1] += a1[i] * y - b1[i] * x;
+                        re[2] += a2[i] * x + b2[i] * y;
+                        im[2] += a2[i] * y - b2[i] * x;
+                        re[3] += a3[i] * x + b3[i] * y;
+                        im[3] += a3[i] * y - b3[i] * x;
+                        i += 1;
+                    }
+                    let mut l = 0;
+                    while l < 4 {
+                        out_re[j + l] = re[l];
+                        out_im[j + l] = im[l];
+                        l += 1;
+                    }
+                    j += 4;
+                }
+                while j < count {
+                    let (a0, b0) = (&a_re[j * stride..j * stride + n], &a_im[j * stride..j * stride + n]);
+                    out_re[j] = dot1(a0, x_re) + dot1(b0, x_im);
+                    out_im[j] = dot1(a0, x_im) - dot1(b0, x_re);
+                    j += 1;
+                }
+            }
+
+            /// `columns_axpy` for complex numbers.
+            #[inline(never)]
+            pub fn columns_axpy_complex(a: [&[$T]; 2], stride: usize, c: [&[$T]; 2], y: [&mut [$T]; 2]) {
+                let ([a_re, a_im], [c_re, c_im], [y_re, y_im]) = (a, c, y);
+                let (n, count) = (y_re.len(), c_re.len());
+                let mut j = 0;
+                while j + 4 <= count {
+                    let s = j * stride;
+                    let (a0, b0) = (&a_re[s..s + n], &a_im[s..s + n]);
+                    let s = s + stride;
+                    let (a1, b1) = (&a_re[s..s + n], &a_im[s..s + n]);
+                    let s = s + stride;
+                    let (a2, b2) = (&a_re[s..s + n], &a_im[s..s + n]);
+                    let s = s + stride;
+                    let (a3, b3) = (&a_re[s..s + n], &a_im[s..s + n]);
+                    let (c0, d0) = (Vector::splat(c_re[j]), Vector::splat(c_im[j]));
+                    let (c1, d1) = (Vector::splat(c_re[j + 1]), Vector::splat(c_im[j + 1]));
+                    let (c2, d2) = (Vector::splat(c_re[j + 2]), Vector::splat(c_im[j + 2]));
+                    let (c3, d3) = (Vector::splat(c_re[j + 3]), Vector::splat(c_im[j + 3]));
+                    let mut i = 0;
+                    while i + LANES <= n {
+                        let (mut x, mut y) = (load(y_re, i), load(y_im, i));
+                        let (p, q) = (load(a0, i), -load(b0, i));
+                        x = q.mul_add(d0, p.mul_add(c0, x));
+                        y = p.mul_add(d0, y) - q * c0;
+                        let (p, q) = (load(a1, i), -load(b1, i));
+                        x = q.mul_add(d1, p.mul_add(c1, x));
+                        y = p.mul_add(d1, y) - q * c1;
+                        let (p, q) = (load(a2, i), -load(b2, i));
+                        x = q.mul_add(d2, p.mul_add(c2, x));
+                        y = p.mul_add(d2, y) - q * c2;
+                        let (p, q) = (load(a3, i), -load(b3, i));
+                        x = q.mul_add(d3, p.mul_add(c3, x));
+                        y = p.mul_add(d3, y) - q * c3;
+                        store(y_re, i, x);
+                        store(y_im, i, y);
+                        i += LANES;
+                    }
+                    while i < n {
+                        y_re[i] += a0[i] * c_re[j] - b0[i] * c_im[j] + a1[i] * c_re[j + 1] - b1[i] * c_im[j + 1]
+                            + a2[i] * c_re[j + 2]
+                            - b2[i] * c_im[j + 2]
+                            + a3[i] * c_re[j + 3]
+                            - b3[i] * c_im[j + 3];
+                        y_im[i] += a0[i] * c_im[j] + b0[i] * c_re[j] + a1[i] * c_im[j + 1] + b1[i] * c_re[j + 1]
+                            + a2[i] * c_im[j + 2]
+                            + b2[i] * c_re[j + 2]
+                            + a3[i] * c_im[j + 3]
+                            + b3[i] * c_re[j + 3];
+                        i += 1;
+                    }
+                    j += 4;
+                }
+                while j < count {
+                    let (a0, b0) = (&a_re[j * stride..j * stride + n], &a_im[j * stride..j * stride + n]);
+                    axpy1(a0, c_re[j], y_re);
+                    axpy1(b0, -c_im[j], y_re);
+                    axpy1(a0, c_im[j], y_im);
+                    axpy1(b0, c_re[j], y_im);
+                    j += 1;
+                }
+            }
+
+            /// Replaces `x` by `c x + s y`, and `y` by `c y - conj(s) x`, for complex `s`, `x` and `y`.
+            #[inline(never)]
+            pub fn rotate_complex(x: [&mut [$T]; 2], y: [&mut [$T]; 2], c: $T, s: [$T; 2]) {
+                let ([x_re, x_im], [y_re, y_im]) = (x, y);
+                let n = x_re.len();
+                let (cs, p, q) = (Vector::splat(c), Vector::splat(s[0]), Vector::splat(s[1]));
+                let mut i = 0;
+                while i + LANES <= n {
+                    let (a, b) = (load(x_re, i), load(x_im, i));
+                    let (d, e) = (load(y_re, i), load(y_im, i));
+                    store(x_re, i, cs.mul_add(a, p * d - q * e));
+                    store(x_im, i, cs.mul_add(b, p.mul_add(e, q * d)));
+                    store(y_re, i, cs.mul_add(d, -(p.mul_add(a, q * b))));
+                    store(y_im, i, cs.mul_add(e, q * a - p * b));
+                    i += LANES;
+                }
+                while i < n {
+                    let (a, b, d, e) = (x_re[i], x_im[i], y_re[i], y_im[i]);
+                    x_re[i] = c * a + (s[0] * d - s[1] * e);
+                    x_im[i] = c * b + (s[0] * e + s[1] * d);
+                    y_re[i] = c * d - (s[0] * a + s[1] * b);
+                    y_im[i] = c * e - (s[0] * b - s[1] * a);
+                    i += 1;
+                }
+            }
+
+            /// `rotate_complex` of the first two rows of a matrix, in its first `count` columns.
+            #[inline(never)]
+            pub fn rotate_two_rows(a: [&mut [$T]; 2], stride: usize, count: usize, c: $T, s: [$T; 2]) {
+                let [a_re, a_im] = a;
+                let mut at = 0;
+                let mut j = 0;
+                while j < count {
+                    let (a, b, d, e) = (a_re[at], a_im[at], a_re[at + 1], a_im[at + 1]);
+                    a_re[at] = c * a + (s[0] * d - s[1] * e);
+                    a_im[at] = c * b + (s[0] * e + s[1] * d);
+                    a_re[at + 1] = c * d - (s[0] * a + s[1] * b);
+                    a_im[at + 1] = c * e - (s[0] * b - s[1] * a);
+                    at += stride;
+                    j += 1;
+                }
+            }
+
+            /// One pass over the columns `a_j` of `a` that does the work of two products of a matrix and a vector.
+            ///
+            /// For each `j`, in blocks of four, `y[j]` gets `tau * (row[j] + a_j · u + y[j])`, `row[j]` loses the new
+            /// `y[j]`, and then `z` gains `a_j * row[j]`.
+            #[inline(never)]
+            pub fn reflect_and_multiply(
+                a: &[$T],
+                stride: usize,
+                u: &[$T],
+                tau: $T,
+                row: &mut [$T],
+                y: &mut [$T],
+                z: &mut [$T],
+            ) {
+                let (n, count) = (u.len(), row.len());
+                let mut j = 0;
+                while j + 4 <= count {
+                    let s = j * stride;
+                    let a0 = &a[s..s + n];
+                    let a1 = &a[s + stride..s + stride + n];
+                    let a2 = &a[s + 2 * stride..s + 2 * stride + n];
+                    let a3 = &a[s + 3 * stride..s + 3 * stride + n];
+                    let found = dot4(a0, a1, a2, a3, u);
+                    let mut l = 0;
+                    while l < 4 {
+                        let new = tau * (row[j + l] + found[l] + y[j + l]);
+                        y[j + l] = new;
+                        row[j + l] -= new;
+                        l += 1;
+                    }
+                    axpy4(a0, a1, a2, a3, [row[j], row[j + 1], row[j + 2], row[j + 3]], z);
+                    j += 4;
+                }
+                while j < count {
+                    let column = &a[j * stride..j * stride + n];
+                    let new = tau * (row[j] + dot1(column, u) + y[j]);
+                    y[j] = new;
+                    row[j] -= new;
+                    axpy1(column, row[j], z);
+                    j += 1;
+                }
+            }
+
+            /// `reflect_and_multiply` for complex numbers, where `a_j · u` conjugates `a_j`. The arrays have the real
+            /// and the imaginary parts.
+            #[inline(never)]
+            pub fn reflect_and_multiply_complex(
+                a: [&[$T]; 2],
+                stride: usize,
+                u: [&[$T]; 2],
+                tau: [$T; 2],
+                row: [&mut [$T]; 2],
+                y: [&mut [$T]; 2],
+                z: [&mut [$T]; 2],
+            ) {
+                let ([a_re, a_im], [u_re, u_im]) = (a, u);
+                let ([row_re, row_im], [y_re, y_im], [z_re, z_im]) = (row, y, z);
+                let (n, count) = (u_re.len(), row_re.len());
+                let mut j = 0;
+                while j + 4 <= count {
+                    let s = j * stride;
+                    let (a0, b0) = (&a_re[s..s + n], &a_im[s..s + n]);
+                    let s = s + stride;
+                    let (a1, b1) = (&a_re[s..s + n], &a_im[s..s + n]);
+                    let s = s + stride;
+                    let (a2, b2) = (&a_re[s..s + n], &a_im[s..s + n]);
+                    let s = s + stride;
+                    let (a3, b3) = (&a_re[s..s + n], &a_im[s..s + n]);
+                    let (rr, ii) = (dot4(a0, a1, a2, a3, u_re), dot4(b0, b1, b2, b3, u_im));
+                    let (ri, ir) = (dot4(a0, a1, a2, a3, u_im), dot4(b0, b1, b2, b3, u_re));
+                    let (mut c, mut d, mut minus_d) = ([0.0; 4], [0.0; 4], [0.0; 4]);
+                    let mut l = 0;
+                    while l < 4 {
+                        let re = row_re[j + l] + (rr[l] + ii[l]) + y_re[j + l];
+                        let im = row_im[j + l] + (ri[l] - ir[l]) + y_im[j + l];
+                        let (new_re, new_im) = (tau[0] * re - tau[1] * im, tau[0] * im + tau[1] * re);
+                        y_re[j + l] = new_re;
+                        y_im[j + l] = new_im;
+                        c[l] = row_re[j + l] - new_re;
+                        d[l] = row_im[j + l] - new_im;
+                        minus_d[l] = -d[l];
+                        row_re[j + l] = c[l];
+                        row_im[j + l] = d[l];
+                        l += 1;
+                    }
+                    axpy4(a0, a1, a2, a3, c, z_re);
+                    axpy4(b0, b1, b2, b3, minus_d, z_re);
+                    axpy4(a0, a1, a2, a3, d, z_im);
+                    axpy4(b0, b1, b2, b3, c, z_im);
+                    j += 4;
+                }
+                while j < count {
+                    let s = j * stride;
+                    let (a0, b0) = (&a_re[s..s + n], &a_im[s..s + n]);
+                    let re = row_re[j] + (dot1(a0, u_re) + dot1(b0, u_im)) + y_re[j];
+                    let im = row_im[j] + (dot1(a0, u_im) - dot1(b0, u_re)) + y_im[j];
+                    let (new_re, new_im) = (tau[0] * re - tau[1] * im, tau[0] * im + tau[1] * re);
+                    y_re[j] = new_re;
+                    y_im[j] = new_im;
+                    let (c, d) = (row_re[j] - new_re, row_im[j] - new_im);
+                    row_re[j] = c;
+                    row_im[j] = d;
+                    axpy1(a0, c, z_re);
+                    axpy1(b0, -d, z_re);
+                    axpy1(a0, d, z_im);
+                    axpy1(b0, c, z_im);
+                    j += 1;
+                }
+            }
+
+            /// Adds to `y` the product of a symmetric matrix with `x`. Only the matrix's lower triangle is read, and its
+            /// diagonal starts at `a[0]`. Of the triangle, it takes the first `count` columns, and their mirror images.
+            #[inline(never)]
+            pub fn lower_multiply(a: &[$T], stride: usize, count: usize, x: &[$T], y: &mut [$T]) {
+                let n = x.len();
+                let mut j = 0;
+                while j < count {
+                    let width = (count - j).min(4);
+                    let end = j + width;
+                    let mut c = j;
+                    while c < end {
+                        y[c] += a[c * stride + c] * x[c];
+                        let mut r = c + 1;
+                        while r < end {
+                            let v = a[c * stride + r];
+                            y[r] += v * x[c];
+                            y[c] += v * x[r];
+                            r += 1;
+                        }
+                        c += 1;
+                    }
+                    if end < n && width < 4 {
+                        let mut c = j;
+                        while c < end {
+                            let column = &a[c * stride + end..c * stride + n];
+                            y[c] += dot1(column, &x[end..n]);
+                            axpy1(column, x[c], &mut y[end..n]);
+                            c += 1;
+                        }
+                    } else if end < n {
+                        let s = j * stride;
+                        let found = dot_axpy4(
+                            &a[s + end..s + n],
+                            &a[s + stride + end..s + stride + n],
+                            &a[s + 2 * stride + end..s + 2 * stride + n],
+                            &a[s + 3 * stride + end..s + 3 * stride + n],
+                            &x[end..n],
+                            [x[j], x[j + 1], x[j + 2], x[j + 3]],
+                            &mut y[end..n],
+                        );
+                        y[j] += found[0];
+                        y[j + 1] += found[1];
+                        y[j + 2] += found[2];
+                        y[j + 3] += found[3];
+                    }
+                    j = end;
+                }
+            }
+
+            /// `dot_axpy4` for complex numbers. The products conjugate the columns, whose real parts are in `a` and imaginary
+            /// ones in `b`.
+            #[inline(always)]
+            fn dot_axpy4_complex(
+                a: [&[$T]; 4],
+                b: [&[$T]; 4],
+                x: [&[$T]; 2],
+                c: [[$T; 4]; 2],
+                y: [&mut [$T]; 2],
+            ) -> ([$T; 4], [$T; 4]) {
+                let ([a0, a1, a2, a3], [b0, b1, b2, b3]) = (a, b);
+                let ([x_re, x_im], [y_re, y_im], [c, d]) = (x, y, c);
+                let n = x_re.len();
+                let zero = Vector::splat(0.0);
+                let (mut r0, mut r1, mut r2, mut r3) = (zero, zero, zero, zero);
+                let (mut i0, mut i1, mut i2, mut i3) = (zero, zero, zero, zero);
+                let (c0, d0) = (Vector::splat(c[0]), Vector::splat(d[0]));
+                let (c1, d1) = (Vector::splat(c[1]), Vector::splat(d[1]));
+                let (c2, d2) = (Vector::splat(c[2]), Vector::splat(d[2]));
+                let (c3, d3) = (Vector::splat(c[3]), Vector::splat(d[3]));
+                let one = Vector::splat(1.0);
+                let mut i = 0;
+                while i < n {
+                    // The last few numbers are taken by an overlapping vector, or one at a time.
+                    let (at, mask) = if i + LANES <= n {
+                        (i, one)
+                    } else if HAS_MASKED_TAILS && n >= LANES {
+                        (n - LANES, last_lanes(n - i))
+                    } else {
+                        break;
+                    };
+                    let (x, z) = (load(x_re, at), load(x_im, at));
+                    let (mut u, mut v) = (load(y_re, at), load(y_im, at));
+                    let (mut p, mut q) = (load(a0, at), load(b0, at));
+                    if i + LANES > n {
+                        p = p * mask;
+                        q = q * mask;
+                    }
+                    r0 = q.mul_add(z, p.mul_add(x, r0));
+                    i0 = (-q).mul_add(x, p.mul_add(z, i0));
+                    u = (-q).mul_add(d0, p.mul_add(c0, u));
+                    v = q.mul_add(c0, p.mul_add(d0, v));
+                    let (mut p, mut q) = (load(a1, at), load(b1, at));
+                    if i + LANES > n {
+                        p = p * mask;
+                        q = q * mask;
+                    }
+                    r1 = q.mul_add(z, p.mul_add(x, r1));
+                    i1 = (-q).mul_add(x, p.mul_add(z, i1));
+                    u = (-q).mul_add(d1, p.mul_add(c1, u));
+                    v = q.mul_add(c1, p.mul_add(d1, v));
+                    let (mut p, mut q) = (load(a2, at), load(b2, at));
+                    if i + LANES > n {
+                        p = p * mask;
+                        q = q * mask;
+                    }
+                    r2 = q.mul_add(z, p.mul_add(x, r2));
+                    i2 = (-q).mul_add(x, p.mul_add(z, i2));
+                    u = (-q).mul_add(d2, p.mul_add(c2, u));
+                    v = q.mul_add(c2, p.mul_add(d2, v));
+                    let (mut p, mut q) = (load(a3, at), load(b3, at));
+                    if i + LANES > n {
+                        p = p * mask;
+                        q = q * mask;
+                    }
+                    r3 = q.mul_add(z, p.mul_add(x, r3));
+                    i3 = (-q).mul_add(x, p.mul_add(z, i3));
+                    u = (-q).mul_add(d3, p.mul_add(c3, u));
+                    v = q.mul_add(c3, p.mul_add(d3, v));
+                    store(y_re, at, u);
+                    store(y_im, at, v);
+                    i += LANES;
+                }
+                let mut re = [r0.reduce_sum(), r1.reduce_sum(), r2.reduce_sum(), r3.reduce_sum()];
+                let mut im = [i0.reduce_sum(), i1.reduce_sum(), i2.reduce_sum(), i3.reduce_sum()];
+                while i < n {
+                    let (x, z) = (x_re[i], x_im[i]);
+                    let mut l = 0;
+                    while l < 4 {
+                        let (p, q) = (a[l][i], b[l][i]);
+                        re[l] += p * x + q * z;
+                        im[l] += p * z - q * x;
+                        y_re[i] += p * c[l] - q * d[l];
+                        y_im[i] += p * d[l] + q * c[l];
+                        l += 1;
+                    }
+                    i += 1;
+                }
+                (re, im)
+            }
+
+            /// `lower_multiply` for a Hermitian matrix. The imaginary parts on its diagonal aren't read.
+            #[inline(never)]
+            pub fn lower_multiply_complex(
+                a: [&[$T]; 2],
+                stride: usize,
+                count: usize,
+                x: [&[$T]; 2],
+                y: [&mut [$T]; 2],
+            ) {
+                let ([a_re, a_im], [x_re, x_im], [y_re, y_im]) = (a, x, y);
+                let n = x_re.len();
+                let mut j = 0;
+                while j < count {
+                    let width = (count - j).min(4);
+                    let end = j + width;
+                    let mut c = j;
+                    while c < end {
+                        let v = a_re[c * stride + c];
+                        y_re[c] += v * x_re[c];
+                        y_im[c] += v * x_im[c];
+                        let mut r = c + 1;
+                        while r < end {
+                            let (v, w) = (a_re[c * stride + r], a_im[c * stride + r]);
+                            y_re[r] += v * x_re[c] - w * x_im[c];
+                            y_im[r] += v * x_im[c] + w * x_re[c];
+                            y_re[c] += v * x_re[r] + w * x_im[r];
+                            y_im[c] += v * x_im[r] - w * x_re[r];
+                            r += 1;
+                        }
+                        c += 1;
+                    }
+                    if end < n && width < 4 {
+                        let (below_re, below_im) = (&x_re[end..n], &x_im[end..n]);
+                        let mut c = j;
+                        while c < end {
+                            let s = c * stride;
+                            let (p, q) = (&a_re[s + end..s + n], &a_im[s + end..s + n]);
+                            y_re[c] += dot1(p, below_re) + dot1(q, below_im);
+                            y_im[c] += dot1(p, below_im) - dot1(q, below_re);
+                            axpy1(p, x_re[c], &mut y_re[end..n]);
+                            axpy1(q, -x_im[c], &mut y_re[end..n]);
+                            axpy1(p, x_im[c], &mut y_im[end..n]);
+                            axpy1(q, x_re[c], &mut y_im[end..n]);
+                            c += 1;
+                        }
+                    } else if end < n {
+                        let s = j * stride;
+                        let (a0, b0) = (&a_re[s + end..s + n], &a_im[s + end..s + n]);
+                        let s = s + stride;
+                        let (a1, b1) = (&a_re[s + end..s + n], &a_im[s + end..s + n]);
+                        let s = s + stride;
+                        let (a2, b2) = (&a_re[s + end..s + n], &a_im[s + end..s + n]);
+                        let s = s + stride;
+                        let (a3, b3) = (&a_re[s + end..s + n], &a_im[s + end..s + n]);
+                        let re = [x_re[j], x_re[j + 1], x_re[j + 2], x_re[j + 3]];
+                        let im = [x_im[j], x_im[j + 1], x_im[j + 2], x_im[j + 3]];
+                        let below = [&x_re[end..n], &x_im[end..n]];
+                        let (first_re, rest_re) = y_re.split_at_mut(end);
+                        let (first_im, rest_im) = y_im.split_at_mut(end);
+                        let (re, im) =
+                            dot_axpy4_complex([a0, a1, a2, a3], [b0, b1, b2, b3], below, [re, im], [rest_re, rest_im]);
+                        let mut l = 0;
+                        while l < 4 {
+                            first_re[j + l] += re[l];
+                            first_im[j + l] += im[l];
+                            l += 1;
+                        }
+                    }
+                    j = end;
+                }
+            }
+
+            /// Subtracts `tau (v · a_j) v` from each of the first `count` columns `a_j` of `a`.
+            #[inline(never)]
+            pub fn reflect_columns(v: &[$T], tau: $T, a: &mut [$T], stride: usize, count: usize) {
+                let n = v.len();
+                let mut j = 0;
+                while j < count {
+                    let column = &mut a[j * stride..j * stride + n];
+                    let sum = dot1(column, v);
+                    axpy1(v, -(tau * sum), column);
+                    j += 1;
+                }
+            }
+
+            /// `reflect_columns` for complex numbers, where `v · a_j` conjugates `v`.
+            #[inline(never)]
+            pub fn reflect_columns_complex(
+                v: [&[$T]; 2],
+                tau: [$T; 2],
+                a: [&mut [$T]; 2],
+                stride: usize,
+                count: usize,
+            ) {
+                let ([v_re, v_im], [a_re, a_im]) = (v, a);
+                let n = v_re.len();
+                let zero = Vector::splat(0.0);
+                let mut j = 0;
+                while j < count {
+                    let (x, y) = (&mut a_re[j * stride..j * stride + n], &mut a_im[j * stride..j * stride + n]);
+                    let (mut rr, mut ii, mut ri, mut ir) = (zero, zero, zero, zero);
+                    let mut i = 0;
+                    while i + LANES <= n {
+                        let (p, q, s, t) = (load(v_re, i), load(v_im, i), load(x, i), load(y, i));
+                        rr = p.mul_add(s, rr);
+                        ii = q.mul_add(t, ii);
+                        ri = p.mul_add(t, ri);
+                        ir = q.mul_add(s, ir);
+                        i += LANES;
+                    }
+                    if HAS_MASKED_TAILS && i < n && n >= LANES {
+                        let (at, mask) = (n - LANES, last_lanes(n - i));
+                        let (p, q) = (load(v_re, at) * mask, load(v_im, at) * mask);
+                        let (s, t) = (load(x, at), load(y, at));
+                        rr = p.mul_add(s, rr);
+                        ii = q.mul_add(t, ii);
+                        ri = p.mul_add(t, ri);
+                        ir = q.mul_add(s, ir);
+                        i = n;
+                    }
+                    let (mut re, mut im) = ((rr + ii).reduce_sum(), (ri - ir).reduce_sum());
+                    while i < n {
+                        re += v_re[i] * x[i] + v_im[i] * y[i];
+                        im += v_re[i] * y[i] - v_im[i] * x[i];
+                        i += 1;
+                    }
+                    let (c, d) = (tau[1] * im - tau[0] * re, -(tau[0] * im + tau[1] * re));
+                    let (cs, ds) = (Vector::splat(c), Vector::splat(d));
+                    let mut i = 0;
+                    while i + LANES <= n {
+                        let (p, q, s, t) = (load(v_re, i), load(v_im, i), load(x, i), load(y, i));
+                        store(x, i, (-q).mul_add(ds, p.mul_add(cs, s)));
+                        store(y, i, q.mul_add(cs, p.mul_add(ds, t)));
+                        i += LANES;
+                    }
+                    if HAS_MASKED_TAILS && i < n && n >= LANES {
+                        let (at, mask) = (n - LANES, last_lanes(n - i));
+                        let (p, q) = (load(v_re, at) * mask, load(v_im, at) * mask);
+                        let (s, t) = (load(x, at), load(y, at));
+                        store(x, at, (-q).mul_add(ds, p.mul_add(cs, s)));
+                        store(y, at, q.mul_add(cs, p.mul_add(ds, t)));
+                        i = n;
+                    }
+                    while i < n {
+                        x[i] += v_re[i] * c - v_im[i] * d;
+                        y[i] += v_re[i] * d + v_im[i] * c;
+                        i += 1;
+                    }
+                    j += 1;
+                }
+            }
+
+            /// Replaces `x` by `c x + s y`, and `y` by `c y - s x`.
+            #[inline(never)]
+            pub fn rotate(x: &mut [$T], y: &mut [$T], c: $T, s: $T) {
+                let n = x.len();
+                let (cs, ss) = (Vector::splat(c), Vector::splat(s));
+                let mut i = 0;
+                while i + LANES <= n {
+                    let (a, b) = (load(x, i), load(y, i));
+                    store(x, i, cs.mul_add(a, ss * b));
+                    store(y, i, cs.mul_add(b, -(ss * a)));
+                    i += LANES;
+                }
+                while i < n {
+                    let (a, b) = (x[i], y[i]);
+                    x[i] = c * a + s * b;
+                    y[i] = c * b - s * a;
+                    i += 1;
+                }
+            }
+
+            /// `to[places[j]]` becomes `from[j] * factor`. Each place has to be inside `to`.
+            #[inline(never)]
+            pub fn scatter_scaled(from: &[f64], factor: f64, places: &[usize], to: &mut [$T]) {
+                let mut j = 0;
+                while j < from.len() {
+                    to[places[j]] = (from[j] * factor) as $T;
+                    j += 1;
+                }
+            }
+
+            /// Copies a matrix of `rows` by `columns` to its transpose, in blocks. Rows of either one are contiguous.
+            #[inline(never)]
+            pub fn transpose(
+                rows: usize,
+                columns: usize,
+                from: &[$T],
+                from_stride: usize,
+                to: &mut [$T],
+                to_stride: usize,
+            ) {
+                // As many rows as fill a cache line of `to`.
+                const BLOCK: usize = 2 * LANES;
+                let mut r = 0;
+                while r + BLOCK <= rows {
+                    let mut c = 0;
+                    while c + LANES <= columns {
+                        transpose_tile(&from[r * from_stride + c..], from_stride, &mut to[c * to_stride + r..], to_stride);
+                        let below = r + LANES;
+                        transpose_tile(
+                            &from[below * from_stride + c..],
+                            from_stride,
+                            &mut to[c * to_stride + below..],
+                            to_stride,
+                        );
+                        c += LANES;
+                    }
+                    while c < columns {
+                        let mut i = r;
+                        while i < r + BLOCK {
+                            to[c * to_stride + i] = from[i * from_stride + c];
+                            i += 1;
+                        }
+                        c += 1;
+                    }
+                    r += BLOCK;
+                }
+                while r < rows {
+                    let mut c = 0;
+                    while c < columns {
+                        to[c * to_stride + r] = from[r * from_stride + c];
+                        c += 1;
+                    }
+                    r += 1;
+                }
+            }
+
+            /// Transposes `LANES` by `LANES` numbers. Interleaving the first half of the rows with the second, once for
+            /// each time that 2 divides `LANES`, moves each number to its place.
+            #[inline(always)]
+            fn transpose_tile(from: &[$T], from_stride: usize, to: &mut [$T], to_stride: usize) {
+                const HALF: usize = LANES / 2;
+                let mut rows = [Vector::splat(0.0); LANES];
+                let mut i = 0;
+                while i < LANES {
+                    rows[i] = load(from, i * from_stride);
+                    i += 1;
+                }
+                let mut left = LANES;
+                while left > 1 {
+                    let mut next = rows;
+                    let mut i = 0;
+                    while i < HALF {
+                        next[2 * i] = simd_swizzle!(rows[i], rows[i + HALF], $low);
+                        next[2 * i + 1] = simd_swizzle!(rows[i], rows[i + HALF], $high);
+                        i += 1;
+                    }
+                    rows = next;
+                    left /= 2;
+                }
+                let mut i = 0;
+                while i < LANES {
+                    store(to, i * to_stride, rows[i]);
+                    i += 1;
+                }
+            }
+        }
+    )*};
+}
+
+// The lanes of two vectors, interleaved, since `Simd::interleave` takes them one at a time. Then the numbers of
+// `last_lanes`.
+kernels! {
+    single: f32 8, [0, 8, 1, 9, 2, 10, 3, 11] [4, 12, 5, 13, 6, 14, 7, 15]
+        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+    double: f64 4, [0, 4, 1, 5] [2, 6, 3, 7] [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+}
+
+/// Sums and vectors for `divide`, which are in `f64` for every type of matrix.
+pub mod secular {
+    use std::simd::StdFloat;
+    use std::simd::prelude::*;
+
+    const LANES: usize = 4;
+    type Vector = Simd<f64, 4>;
+
+    #[inline(always)]
+    fn load(x: &[f64], at: usize) -> Vector {
+        Vector::from_slice(&x[at..at + LANES])
+    }
+
+    #[inline(always)]
+    fn store(x: &mut [f64], at: usize, v: Vector) {
+        v.copy_to_slice(&mut x[at..at + LANES]);
+    }
+
+    /// The sums of `t = squares[j] / gap` and of `t / gap`, where `gap` is `(poles[j] - shift - mu) * (poles[j] +
+    /// shift + mu)`.
+    #[inline(never)]
+    pub fn sums(poles: &[f64], squares: &[f64], shift: f64, mu: f64) -> (f64, f64) {
+        let n = poles.len();
+        let (shifts, mus) = (Vector::splat(shift), Vector::splat(mu));
+        let one = Vector::splat(1.0);
+        let zero = Vector::splat(0.0);
+        let (mut s0, mut s1, mut d0, mut d1) = (zero, zero, zero, zero);
+        let mut j = 0;
+        while j + 2 * LANES <= n {
+            let (p0, p1) = (load(poles, j), load(poles, j + LANES));
+            let r0 = one / ((p0 - shifts - mus) * (p0 + shifts + mus));
+            let r1 = one / ((p1 - shifts - mus) * (p1 + shifts + mus));
+            let (t0, t1) = (load(squares, j) * r0, load(squares, j + LANES) * r1);
+            s0 += t0;
+            s1 += t1;
+            d0 = t0.mul_add(r0, d0);
+            d1 = t1.mul_add(r1, d1);
+            j += 2 * LANES;
+        }
+        let (mut sum, mut slope) = ((s0 + s1).reduce_sum(), (d0 + d1).reduce_sum());
+        while j < n {
+            let r = 1.0 / ((poles[j] - shift - mu) * (poles[j] + shift + mu));
+            let t = squares[j] * r;
+            sum += t;
+            slope += t * r;
+            j += 1;
+        }
+        (sum, slope)
+    }
+
+    /// `gaps[j]` becomes `(poles[j] - shift - mu) * (poles[j] + shift + mu)`.
+    #[inline(never)]
+    pub fn gaps(poles: &[f64], shift: f64, mu: f64, gaps: &mut [f64]) {
+        let n = poles.len();
+        let (shifts, mus) = (Vector::splat(shift), Vector::splat(mu));
+        let mut j = 0;
+        while j + LANES <= n {
+            let p = load(poles, j);
+            store(gaps, j, (p - shifts - mus) * (p + shifts + mus));
+            j += LANES;
+        }
+        while j < n {
+            gaps[j] = (poles[j] - shift - mu) * (poles[j] + shift + mu);
+            j += 1;
+        }
+    }
+
+    /// Multiplies each `products[j]` by `gaps[j] / ((poles[j] - pole) * (poles[j] + pole))`.
+    #[inline(never)]
+    pub fn multiply_ratios(products: &mut [f64], gaps: &[f64], poles: &[f64], pole: f64) {
+        let n = products.len();
+        let ps = Vector::splat(pole);
+        let mut j = 0;
+        while j + LANES <= n {
+            let p = load(poles, j);
+            let next = load(products, j) * (load(gaps, j) / ((p - ps) * (p + ps)));
+            store(products, j, next);
+            j += LANES;
+        }
+        while j < n {
+            products[j] *= gaps[j] / ((poles[j] - pole) * (poles[j] + pole));
+            j += 1;
+        }
+    }
+
+    /// Sets `v[j]` to `z[j] / gaps[j]` and `u[j]` to `poles[j] * v[j]`, and gives the sums of the squares of `u` and
+    /// `v`.
+    #[inline(never)]
+    pub fn vectors(z: &[f64], gaps: &[f64], poles: &[f64], u: &mut [f64], v: &mut [f64]) -> (f64, f64) {
+        let n = z.len();
+        let zero = Vector::splat(0.0);
+        let (mut uu, mut vv) = (zero, zero);
+        let mut j = 0;
+        while j + LANES <= n {
+            let x = load(z, j) / load(gaps, j);
+            let y = load(poles, j) * x;
+            store(v, j, x);
+            store(u, j, y);
+            uu = y.mul_add(y, uu);
+            vv = x.mul_add(x, vv);
+            j += LANES;
+        }
+        let (mut u_sum, mut v_sum) = (uu.reduce_sum(), vv.reduce_sum());
+        while j < n {
+            let x = z[j] / gaps[j];
+            let y = poles[j] * x;
+            v[j] = x;
+            u[j] = y;
+            u_sum += y * y;
+            v_sum += x * x;
+            j += 1;
+        }
+        (u_sum, v_sum)
+    }
+}

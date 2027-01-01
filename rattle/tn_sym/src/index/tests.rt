@@ -1,0 +1,106 @@
+//! The Rust crate's tests.
+
+use super::*;
+
+fn u1_from(charges: &[i64], flow: Flow) -> TensorIndex {
+    TensorIndex::from_charges(Symmetry::U1, charges, flow, "x").unwrap()
+}
+
+#[test]
+fn from_charges_derives_sorted_sectors_and_preserves_dense_order() {
+    let idx = u1_from(&[1, -1, 0, 1, -1, 1], Flow::In);
+    assert_eq!(idx.sectors(), &[-1, 0, 1]);
+    assert_eq!(idx.multiplicities(), &[2, 1, 3]);
+    assert_eq!(idx.dim(), 6);
+    assert_eq!(idx.n_sectors(), 3);
+    assert_eq!(idx.charges(), vec![1, -1, 0, 1, -1, 1]);
+}
+
+#[test]
+fn construction_repair_734_canonicalizes_merges_sorts() {
+    let idx = TensorIndex::new(Symmetry::Zn(2), vec![-1, 1, 0], vec![2, 3, 4], Flow::In, "z").unwrap();
+    assert_eq!(idx.sectors(), &[0, 1]);
+    assert_eq!(idx.multiplicities(), &[4, 5]);
+    assert_eq!(idx.dim(), 9);
+    assert_eq!(idx.charges(), vec![0, 0, 0, 0, 1, 1, 1, 1, 1]);
+}
+
+#[test]
+fn sector_lookup_accessors() {
+    let idx = u1_from(&[2, 0, 0, 2, 5], Flow::In);
+    assert_eq!(idx.multiplicity(0), 2);
+    assert_eq!(idx.multiplicity(2), 2);
+    assert_eq!(idx.multiplicity(7), 0);
+    assert!(idx.has_sector(5));
+    assert!(!idx.has_sector(1));
+    assert_eq!(idx.sector_offset(0).unwrap(), 0);
+    assert_eq!(idx.sector_offset(2).unwrap(), 2);
+    assert_eq!(idx.sector_offset(5).unwrap(), 4);
+    assert!(idx.sector_offset(9).is_err());
+}
+
+#[test]
+fn dual_negates_and_resorts_flip_flow_keeps_charges() {
+    let idx = u1_from(&[-1, 0, 2], Flow::In);
+    let d = idx.dual();
+    assert_eq!(d.flow(), Flow::Out);
+    assert_eq!(d.sectors(), &[-2, 0, 1]);
+    assert_eq!(d.charges(), vec![1, 0, -2]);
+
+    let f = idx.flip_flow();
+    assert_eq!(f.flow(), Flow::Out);
+    assert_eq!(f.sectors(), idx.sectors());
+    assert_eq!(f.charges(), idx.charges());
+
+    let dd = d.dual();
+    assert_eq!(dd.sectors(), idx.sectors());
+    assert_eq!(dd.flow(), Flow::In);
+}
+
+#[test]
+fn is_dual_of_vs_compatible_with() {
+    let a = u1_from(&[-1, 0, 1], Flow::In);
+    assert!(a.is_dual_of(&a.dual()));
+    assert!(!a.is_dual_of(&a));
+    assert!(!a.is_dual_of(&a.flip_flow()));
+
+    assert!(a.compatible_with(&a.flip_flow()));
+    assert!(a.compatible_with(&a.dual()));
+    let b = u1_from(&[0, 0], Flow::Out);
+    assert!(!a.compatible_with(&b));
+    let z = TensorIndex::from_charges(Symmetry::Zn(2), &[0, 1, 1], Flow::Out, "x").unwrap();
+    assert!(!a.compatible_with(&z));
+}
+
+#[test]
+fn eq_is_dense_order_sensitive_and_relabel_works() {
+    let a = u1_from(&[1, 0], Flow::In);
+    let b = u1_from(&[0, 1], Flow::In);
+    assert_ne!(a, b);
+    let c = u1_from(&[1, 0], Flow::In);
+    assert_eq!(a, c);
+    assert_ne!(a, a.relabel("y"));
+    assert_eq!(a.relabel("y").label(), "y");
+    assert_ne!(a, a.flip_flow());
+}
+
+#[test]
+fn asymmetric_dual_of_flip_flow_differs() {
+    let a = u1_from(&[0, 2], Flow::In);
+    assert!(!a.is_dual_of(&a.flip_flow()));
+    assert!(a.is_dual_of(&a.dual()));
+}
+
+#[test]
+fn construction_errors() {
+    assert!(TensorIndex::new(Symmetry::U1, vec![0, 1], vec![1], Flow::In, "x").is_err());
+}
+
+/// One of our own: a leg from a table equals one from charges that are sorted, also if a sector is empty.
+#[test]
+fn legs_from_tables_and_from_charges_are_equal() {
+    let table = TensorIndex::new(Symmetry::U1, vec![2, 0, 1], vec![1, 2, 0], Flow::In, "x").unwrap();
+    assert_eq!(table.sectors(), &[0, 1, 2]);
+    assert_eq!(table, u1_from(&[0, 0, 2], Flow::In));
+    assert_ne!(table, u1_from(&[0, 2, 0], Flow::In));
+}

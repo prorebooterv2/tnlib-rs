@@ -1,0 +1,19 @@
+[package]
+name = "tn-alg"
+version.workspace = true
+description = "Tensor-network algorithms: MPS/MPO, DMRG, TEBD, TRG, CTMRG"
+rust-version.workspace = true
+keywords.workspace = true
+categories.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+tn-core = { workspace = true }
+tn-linalg = { workspace = true }
+tn-sym = { workspace = true }
+tn-net = { workspace = true }
+
+[dev-dependencies]
+num-complex = { workspace = true }

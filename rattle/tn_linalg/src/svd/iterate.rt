@@ -1,0 +1,257 @@
+//! The SVD of an upper bidiagonal matrix by implicit QR iteration, as in LAPACK's `dbdsqr`. COPYING.LAPACK has its
+//! license.
+
+use super::{SvdError, TINY};
+use crate::scalar::LinalgReal;
+
+/// Sweeps for each singular value, on average. Two or three are usual.
+const SWEEPS: usize = 30;
+
+/// Lists of vectors that a decomposition rotates. Vector `i` has the columns `from..to` of row `first + i`. With no
+/// numbers, there are no vectors to rotate.
+pub struct Rows<'a, R> {
+    pub numbers: &'a mut [R],
+    pub stride: usize,
+    pub first: usize,
+    pub from: usize,
+    pub to: usize,
+}
+
+impl<'a, R: LinalgReal> Rows<'a, R> {
+    /// Replaces vector `i` by `c` times itself plus `s` times vector `j`, for `i < j`, and `j` likewise, with `-s`.
+    pub fn rotate(&mut self, i: usize, j: usize, c: f64, s: f64) {
+        if self.numbers.is_empty() {
+            return;
+        }
+        assert!(i < j && self.to <= self.stride);
+        let (above, below) = self.numbers.split_at_mut((self.first + j) * self.stride);
+        let start = (self.first + i) * self.stride;
+        let x = &mut above[start + self.from..start + self.to];
+        R::rotate(x, &mut below[self.from..self.to], R::from_f64(c), R::from_f64(s));
+    }
+
+    fn negate(&mut self, i: usize) {
+        if self.numbers.is_empty() {
+            return;
+        }
+        let start = (self.first + i) * self.stride;
+        for x in &mut self.numbers[start + self.from..start + self.to] {
+            *x = -*x;
+        }
+    }
+}
+
+/// `c`, `s` and `r` with `c f + s g = r` and `c g - s f = 0`, where `c² + s² = 1`.
+pub fn givens(f: f64, g: f64) -> (f64, f64, f64) {
+    if g == 0.0 {
+        return (1.0, 0.0, f);
+    }
+    if f == 0.0 {
+        return (0.0, 1.0, g);
+    }
+    let size = f.abs().max(g.abs());
+    // The squares of tiny numbers would lose digits.
+    let unit = if size < TINY { size } else { 1.0 };
+    let (f, g) = (f / unit, g / unit);
+    let r = (f * f + g * g).sqrt();
+    (f / r, g / r, r * unit)
+}
+
+/// Takes the matrix with diagonal `d`, and `e` above it, to the diagonal one of its singular values, in no order.
+///
+/// If `e` is as long as `d`, then the matrix has one more column than rows, and its last vector in `right` ends up
+/// orthogonal to its rows. The rotations are applied to `left` and `right`. It stops at the precision of `R`.
+pub fn iterate<R: LinalgReal>(
+    d: &mut [f64],
+    e: &mut [f64],
+    left: &mut Rows<R>,
+    right: &mut Rows<R>,
+) -> Result<(), SvdError> {
+    iterate_up_to(SWEEPS, d, e, left, right)
+}
+
+fn iterate_up_to<R: LinalgReal>(
+    sweeps: usize,
+    d: &mut [f64],
+    e: &mut [f64],
+    left: &mut Rows<R>,
+    right: &mut Rows<R>,
+) -> Result<(), SvdError> {
+    let n = d.len();
+    if n == 0 {
+        return Ok(());
+    }
+    if e.len() == n {
+        drop_last_column(d, e, right);
+    }
+    let mut largest = 0.0f64;
+    for i in 0..n {
+        largest = largest.max(d[i].abs());
+        if i + 1 < n {
+            largest = largest.max(e[i].abs());
+        }
+    }
+    if largest < TINY {
+        d.fill(0.0);
+        return Ok(());
+    }
+
+    let mut sweeps_left = sweeps * n;
+    let mut high = n - 1;
+    while high > 0 {
+        // The last block with nothing negligible above its diagonal.
+        let mut low = high;
+        while low > 0 {
+            let x = e[low - 1].abs();
+            if x <= R::epsilon() * (d[low - 1].abs() + d[low].abs()) || x <= TINY * largest {
+                e[low - 1] = 0.0;
+                break;
+            }
+            low -= 1;
+        }
+        if low == high {
+            high -= 1;
+            continue;
+        }
+        if sweeps_left == 0 {
+            return Err(SvdError::NoConvergence);
+        }
+        sweeps_left -= 1;
+
+        let shift = find_shift(d, e, low, high);
+        if shift == 0.0 {
+            sweep_without_shift(d, e, low, high, left, right);
+        } else {
+            sweep(d, e, low, high, shift, left, right);
+        }
+    }
+    for i in 0..n {
+        if d[i] < 0.0 {
+            d[i] = -d[i];
+            right.negate(i);
+        }
+    }
+    Ok(())
+}
+
+/// Rotates the last column of a matrix with one more column than rows into the others, from the bottom up.
+fn drop_last_column<R: LinalgReal>(d: &mut [f64], e: &mut [f64], right: &mut Rows<R>) {
+    let n = d.len();
+    let mut extra = e[n - 1];
+    e[n - 1] = 0.0;
+    for i in (0..n).rev() {
+        if extra == 0.0 {
+            break;
+        }
+        let (c, s, r) = givens(d[i], extra);
+        d[i] = r;
+        if i > 0 {
+            extra = -s * e[i - 1];
+            e[i - 1] *= c;
+        }
+        right.rotate(i, n, c, s);
+    }
+}
+
+/// The smaller singular value of the block's last two rows and columns, or zero if that is negligible.
+fn find_shift(d: &[f64], e: &[f64], low: usize, high: usize) -> f64 {
+    let mut largest = 0.0f64;
+    let mut smallest = f64::INFINITY;
+    for i in low..=high {
+        largest = largest.max(d[i].abs());
+        smallest = smallest.min(d[i].abs());
+    }
+    for i in low..high {
+        largest = largest.max(e[i].abs());
+    }
+    if smallest <= f64::EPSILON * largest {
+        return 0.0;
+    }
+    let shift = smaller_value(d[high - 1].abs(), e[high - 1].abs(), d[high].abs());
+    let ratio = shift / d[low].abs();
+    if ratio * ratio < f64::EPSILON { 0.0 } else { shift }
+}
+
+/// The smaller singular value of `[f, g; 0, h]`, for nonnegative numbers, as in LAPACK's `dlas2`.
+fn smaller_value(f: f64, g: f64, h: f64) -> f64 {
+    let (low, high) = (f.min(h), f.max(h));
+    if low == 0.0 {
+        return 0.0;
+    }
+    if g < high {
+        let (sum, difference, ratio) = (1.0 + low / high, (high - low) / high, g / high);
+        let square = ratio * ratio;
+        low * (2.0 / ((sum * sum + square).sqrt() + (difference * difference + square).sqrt()))
+    } else {
+        let ratio = high / g;
+        let (sum, difference) = ((1.0 + low / high) * ratio, (high - low) / high * ratio);
+        let c = 1.0 / ((1.0 + sum * sum).sqrt() + (1.0 + difference * difference).sqrt());
+        2.0 * (low * c) * ratio
+    }
+}
+
+fn sweep<R: LinalgReal>(
+    d: &mut [f64],
+    e: &mut [f64],
+    low: usize,
+    high: usize,
+    shift: f64,
+    left: &mut Rows<R>,
+    right: &mut Rows<R>,
+) {
+    let mut f = (d[low].abs() - shift) * (1f64.copysign(d[low]) + shift / d[low]);
+    let mut g = e[low];
+    for i in low..high {
+        let (c, s, r) = givens(f, g);
+        if i > low {
+            e[i - 1] = r;
+        }
+        f = c * d[i] + s * e[i];
+        e[i] = c * e[i] - s * d[i];
+        g = s * d[i + 1];
+        d[i + 1] *= c;
+        right.rotate(i, i + 1, c, s);
+
+        let (c, s, r) = givens(f, g);
+        d[i] = r;
+        f = c * e[i] + s * d[i + 1];
+        d[i + 1] = c * d[i + 1] - s * e[i];
+        if i + 1 < high {
+            g = s * e[i + 1];
+            e[i + 1] *= c;
+        }
+        left.rotate(i, i + 1, c, s);
+    }
+    e[high - 1] = f;
+}
+
+/// Demmel and Kahan's sweep. With a zero on the diagonal, it makes the block's last number above it zero.
+fn sweep_without_shift<R: LinalgReal>(
+    d: &mut [f64],
+    e: &mut [f64],
+    low: usize,
+    high: usize,
+    left: &mut Rows<R>,
+    right: &mut Rows<R>,
+) {
+    let (mut c, mut old_c, mut old_s) = (1.0, 1.0, 0.0);
+    for i in low..high {
+        let (new_c, s, r) = givens(d[i] * c, e[i]);
+        c = new_c;
+        if i > low {
+            e[i - 1] = old_s * r;
+        }
+        right.rotate(i, i + 1, c, s);
+        let (left_c, left_s, value) = givens(old_c * r, d[i + 1] * s);
+        d[i] = value;
+        old_c = left_c;
+        old_s = left_s;
+        left.rotate(i, i + 1, old_c, old_s);
+    }
+    let last = d[high] * c;
+    d[high] = last * old_c;
+    e[high - 1] = last * old_s;
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,73 @@
+-- What a plan has to do. These are all the definitions that the contract of `plan` uses, but for `Perm` of AnTT's library,
+-- which says that two lists have the same elements, each as often, in any order.
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.tn_mpo_plan.types use First, Identity, Op, Second, Span, Step
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length
+from std.Bool use cond, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+-- Each term lies on the chain, and its sites are in order.
+abbrev pub Fits : (sites : ℕ) → List Span → Type 0
+Fits _ [] = Unit
+Fits sites (span ∷ rest) = (span.first ≤ span.last) × (span.last < sites) × Fits sites rest
+
+-- What a term does at a site. `First` also carries the term's coefficient.
+abbrev pub acts : (index : ℕ) → Span → (site : ℕ) → Op
+acts index span site =
+    cond (eqb site span.first) (First index) (cond (eqb site span.last) (Second index) Identity)
+
+-- What a term does at `count` sites from `site` on, one after the other.
+abbrev pub word : (count site index : ℕ) → Span → List Op
+word zero _ _ _ = []
+word (suc count) site index span = acts index span site ∷ word count (suc site) index span
+
+-- The same for each term, on the whole chain. The first term has the number `index`.
+abbrev pub words : (sites index : ℕ) → List Span → List (List Op)
+words _ _ [] = []
+words sites index (span ∷ rest) = word sites 0 index span ∷ words sites (suc index) rest
+
+-- Every way to go on from a state at a site: a step from there, and then one of the ways that `after` gives for its end.
+abbrev pub ways : List Step → (site state : ℕ) (after : ℕ → List (List Op)) → List (List Op)
+ways [] _ _ _ = []
+ways (step ∷ rest) site state after =
+    cond (eqb step.site site && eqb step.left state) (map (λ ops. step.op ∷ ops) (after step.right))
+      []
+    ++ ways rest site state after
+
+-- The operators along each path that starts in `state`, takes one step at each of `count` sites from `site` on, and ends in
+-- `final`. A path that can be taken in two ways is there twice.
+abbrev pub paths : List Step → (final count site state : ℕ) → List (List Op)
+paths _ final zero _ state = cond (eqb state final) [ [] ] []
+paths steps final (suc count) site state =
+    ways steps site state (paths steps final count (suc site))
+
+-- How many terms start at `site` or before, and end after it.
+abbrev pub crossing : (site : ℕ) → List Span → ℕ
+crossing _ [] = 0
+crossing site (span ∷ rest) =
+    cond (leb span.first site && ltb site span.last) 1 0 + crossing site rest
+
+-- The largest such number for the first `sites` sites.
+abbrev pub most_crossing : (sites : ℕ) → List Span → ℕ
+most_crossing zero _ = 0
+most_crossing (suc site) spans = max (crossing site spans) (most_crossing site spans)
+
+-- An operator of a term that exists. Only a term on two sites has a second one.
+abbrev pub Exists : List Span → Op → Type 0
+Exists _ Identity = Unit
+Exists spans (First index) = index < length spans
+Exists spans (Second index) =
+    (span : Span) × (get_elem? spans index ≡ some span) × (span.first < span.last)
+
+-- Each step is at a site of the chain, between two of the states, and has an operator that exists.
+abbrev pub Inside : (sites states : ℕ) → List Span → List Step → Type 0
+Inside _ _ _ [] = Unit
+Inside sites states spans (step ∷ rest) =
+    (step.site < sites)
+    × (step.left < states)
+    × (step.right < states)
+    × Exists spans step.op
+    × Inside sites states spans rest

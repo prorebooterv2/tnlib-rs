@@ -1,0 +1,169 @@
+//! The Rust crate's tests, with their tolerances, and at the end some of our own.
+
+use super::*;
+use tn_core::matmul;
+
+fn u1(charges: &[i64], flow: Flow, label: &str) -> TensorIndex {
+    TensorIndex::from_charges(Symmetry::U1, charges, flow, label).unwrap()
+}
+
+fn sample() -> SymmetricTensor<f64> {
+    let indices = vec![u1(&[0, 1], Flow::In, "a"), u1(&[0, 1, 1], Flow::In, "b"), u1(&[0, 1, 2, 2], Flow::Out, "c")];
+    SymmetricTensor::rand_normal(indices, 101).unwrap()
+}
+
+/// The dense tensor as a matrix, with the left axes as rows.
+fn matricized(t: &SymmetricTensor<f64>, left: &[usize], right: &[usize]) -> Tensor<f64> {
+    let perm: Vec<usize> = left.iter().chain(right.iter()).copied().collect();
+    let d = t.todense().permute(&perm).unwrap().contiguous();
+    let rows: usize = left.iter().map(|&i| t.indices()[i].dim()).product();
+    let cols: usize = right.iter().map(|&i| t.indices()[i].dim()).product();
+    d.reshape(&[rows, cols]).unwrap()
+}
+
+fn diagonal(values: &[f64]) -> Tensor<f64> {
+    let n = values.len();
+    let mut d = Tensor::<f64>::zeros(&[n, n]);
+    for i in 0..n {
+        d.set(&[i, i], values[i]).unwrap();
+    }
+    d
+}
+
+#[test]
+fn spectrum_matches_dense_svd_of_matricized() {
+    let t = sample();
+    let r = svd_sym(&t, &["a", "b"], &["c"], "bond", &TruncationSpec::default()).unwrap();
+    let dense = matricized(&t, &[0, 1], &[2]);
+    let ds = svd(&dense).unwrap();
+    let want: Vec<f64> = ds.s.iter_logical().collect();
+    assert_eq!(r.s_full.len(), want.len());
+    for (g, e) in r.s_full.iter().zip(&want) {
+        assert!((g - e).abs() < 1e-10, "sv dev {}", (g - e).abs());
+    }
+    assert_eq!(r.truncation_err, 0.0);
+}
+
+#[test]
+fn chi_truncation_dims_and_reconstruction() {
+    let t = sample();
+    let spec = TruncationSpec { max_singular_values: Some(3), ..Default::default() };
+    let r = svd_sym(&t, &["a", "b"], &["c"], "bond", &spec).unwrap();
+    assert_eq!(r.s.len(), 3);
+    let bond = r.u.indices().last().unwrap();
+    assert_eq!(bond.dim(), 3);
+    assert_eq!(bond.label(), "bond");
+    assert_eq!(bond.flow(), Flow::Out);
+    assert_eq!(r.vh.indices()[0].flow(), Flow::In);
+    assert_eq!(r.vh.indices()[0].charges(), bond.charges());
+
+    // The best approximation of rank 3 is unique, unless two values at the cut are equal.
+    let dense = matricized(&t, &[0, 1], &[2]);
+    let dr = tn_linalg::svd_truncated(&dense, &spec).unwrap();
+    let dmat = diagonal(&dr.s.iter_logical().collect::<Vec<f64>>());
+    let dense_recon = matmul(&matmul(&dr.u, &dmat).unwrap(), &dr.vh).unwrap();
+
+    let rows = dense.shape()[0];
+    let cols = dense.shape()[1];
+    let ud = r.u.todense().reshape(&[rows, 3]).unwrap();
+    let vhd = r.vh.todense().reshape(&[3, cols]).unwrap();
+    let ours = matmul(&matmul(&ud, &diagonal(&r.s)).unwrap(), &vhd).unwrap();
+    assert!((&ours - &dense_recon).norm() < 1e-9);
+    let rel = (&ours - &dense).norm() / dense.norm();
+    assert!((rel - r.truncation_err).abs() < 1e-9);
+}
+
+#[test]
+fn label_partition_validation() {
+    let t = sample();
+    let spec = TruncationSpec::default();
+    assert!(svd_sym(&t, &["a"], &["c"], "bond", &spec).is_err());
+    assert!(svd_sym(&t, &["a", "b"], &["b", "c"], "bond", &spec).is_err());
+    assert!(svd_sym(&t, &["a", "z"], &["c"], "bond", &spec).is_err());
+}
+
+#[test]
+fn fermionic_is_gated() {
+    let t = SymmetricTensor::<f64>::zeros(vec![
+        TensorIndex::from_charges(Symmetry::FermionParity, &[0, 1], Flow::In, "a").unwrap(),
+        TensorIndex::from_charges(Symmetry::FermionParity, &[0, 1], Flow::Out, "b").unwrap(),
+    ])
+    .unwrap();
+    assert!(svd_sym(&t, &["a"], &["b"], "bond", &TruncationSpec::default()).is_err());
+    assert!(qr_sym(&t, &["a"], &["b"], "bond").is_err());
+}
+
+#[test]
+fn qr_isometry_and_reconstruction() {
+    let t = sample();
+    let r = qr_sym(&t, &["a", "b"], &["c"], "bond").unwrap();
+    let dense = matricized(&t, &[0, 1], &[2]);
+    let (rows, cols) = (dense.shape()[0], dense.shape()[1]);
+    let k = r.q.indices().last().unwrap().dim();
+    let qd = r.q.todense().reshape(&[rows, k]).unwrap();
+    let rd = r.r.todense().reshape(&[k, cols]).unwrap();
+    let qtq = matmul(&qd.t().contiguous(), &qd).unwrap();
+    for i in 0..k {
+        for j in 0..k {
+            let want = if i == j { 1.0 } else { 0.0 };
+            assert!((qtq.get(&[i, j]).unwrap() - want).abs() < 1e-10);
+        }
+    }
+    let recon = matmul(&qd, &rd).unwrap();
+    assert!((&recon - &dense).norm() < 1e-10);
+    assert_eq!(r.q.indices().last().unwrap().charges(), r.r.indices()[0].charges());
+    assert_eq!(r.q.indices().last().unwrap().flow(), Flow::Out);
+    assert_eq!(r.r.indices()[0].flow(), Flow::In);
+}
+
+// ---- Our own
+
+/// Both decompositions give the tensor back, for each way to share out its legs.
+#[test]
+fn factors_contract_to_the_tensor() {
+    let t = sample();
+    let splits: [(&[&str], &[&str]); 5] =
+        [(&["a", "b"], &["c"]), (&["c"], &["a", "b"]), (&["b"], &["c", "a"]), (&["c", "b", "a"], &[]), (&[], &["b", "a", "c"])];
+    for (left, right) in splits {
+        let r = svd_sym(&t, left, right, "bond", &TruncationSpec::default()).unwrap();
+        let n = r.s.len();
+        let charges = r.vh.indices()[0].charges();
+        let bond = |flow: Flow, label: &str| u1(&charges, flow, label);
+        let s = SymmetricTensor::from_dense(&diagonal(&r.s), vec![bond(Flow::In, "bond"), bond(Flow::Out, "x")], 0.0).unwrap();
+        assert_eq!(s.dense_shape(), vec![n, n]);
+        let mut labels = vec!["x"];
+        labels.extend_from_slice(right);
+        let us = crate::contract(&r.u, &s, None).unwrap();
+        let back = crate::contract(&us, &r.vh.relabeled(&labels).unwrap(), Some(&["a", "b", "c"])).unwrap();
+        assert!((&back.todense() - &t.todense()).norm() < 1e-12);
+
+        let r = qr_sym(&t, left, right, "bond").unwrap();
+        let back = crate::contract(&r.q, &r.r, Some(&["a", "b", "c"])).unwrap();
+        assert!((&back.todense() - &t.todense()).norm() < 1e-12);
+    }
+}
+
+#[test]
+fn normalized_values_sum_to_one() {
+    let spec = TruncationSpec { max_singular_values: Some(2), normalize: true, ..Default::default() };
+    let r = svd_sym(&sample(), &["a", "b"], &["c"], "bond", &spec).unwrap();
+    assert!((r.s.iter().sum::<f64>() - 1.0).abs() < 1e-15);
+    assert!(r.s_full[0] > r.s[0]);
+}
+
+#[test]
+fn a_tensor_without_blocks_gets_a_bond_of_dimension_zero() {
+    let indices = vec![u1(&[0], Flow::In, "a"), u1(&[1], Flow::Out, "b")];
+    let t = SymmetricTensor::<f64>::zeros(indices).unwrap();
+    let r = svd_sym(&t, &["a"], &["b"], "bond", &TruncationSpec::default()).unwrap();
+    assert_eq!((r.s.len(), r.s_full.len(), r.u.n_blocks()), (0, 0, 0));
+    assert_eq!(r.vh.dense_shape(), vec![0, 1]);
+    assert_eq!(qr_sym(&t, &["a"], &["b"], "bond").unwrap().q.dense_shape(), vec![1, 0]);
+}
+
+#[test]
+fn rank_zero_is_an_error() {
+    let t = SymmetricTensor::<f64>::zeros(vec![]).unwrap();
+    assert!(svd_sym(&t, &[], &[], "bond", &TruncationSpec::default()).is_err());
+    assert!(qr_sym(&t, &[], &[], "bond").is_err());
+}

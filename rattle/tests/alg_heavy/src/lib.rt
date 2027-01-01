@@ -1,0 +1,115 @@
+//! The heavy tests of the Rust crate `tn-alg`, with their tolerances. There, they are marked `#[ignore]`.
+
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use std::time::Instant;
+use tn_alg::ctmrg::ProjectorMethod;
+use tn_alg::ops::{sm, sp, sz};
+use tn_alg::trg::ising_beta_critical;
+use tn_alg::{AutoMpo, CtmConfig, Dmrg, DmrgConfig, Hotrg, Idmrg, IdmrgConfig, IpepsSu, Mpo, Mps, SymDmrg, SymMps, Trg};
+use tn_alg::{TrgConfig, bulk_w_heisenberg, heisenberg_rotated_bond, ising_free_energy_exact, ising_tensor};
+use tn_alg::{symmetrize_mpo, two_site_gate};
+
+fn heisenberg(l: usize) -> Mpo<f64> {
+    let mut sum = AutoMpo::<f64>::new(l, 2);
+    for i in 0..l - 1 {
+        sum.add_term(1.0, &[(i, &sz()), (i + 1, &sz())]).unwrap();
+        sum.add_term(0.5, &[(i, &sp()), (i + 1, &sm())]).unwrap();
+        sum.add_term(0.5, &[(i, &sm()), (i + 1, &sp())]).unwrap();
+    }
+    sum.build().unwrap()
+}
+
+/// From tenax, for 32 spins and bonds of 64.
+const TENAX_DMRG: f64 = -13.997315618007;
+
+fn dmrg_config() -> DmrgConfig {
+    DmrgConfig { max_bond_dim: 64, num_sweeps: 12, convergence_tol: 1e-10, ..Default::default() }
+}
+
+#[test]
+fn dmrg_l32_matches_tenax_oracle() {
+    let psi0 = Mps::<f64>::random(32, 2, 64, 7).unwrap();
+    let start = Instant::now();
+    let r = Dmrg::run(&heisenberg(32), &psi0, &dmrg_config()).unwrap();
+    let dev = (r.energy - TENAX_DMRG).abs();
+    println!("L=32 chi=64: E = {:.12}, dev {dev:.1e} ({:.1?})", r.energy, start.elapsed());
+    assert!(dev < 1e-8);
+}
+
+#[test]
+fn symmetric_dmrg_l32_matches_tenax_oracle() {
+    let mpo = symmetrize_mpo(&heisenberg(32), &[1, -1], 1e-12).unwrap();
+    let basis: Vec<usize> = (0..32).map(|i| i % 2).collect();
+    let psi0 = SymMps::<f64>::product_state(&[1, -1], &basis).unwrap();
+    let start = Instant::now();
+    let (e, psi) = SymDmrg::run(&mpo, &psi0, &dmrg_config()).unwrap();
+    let dev = (e - TENAX_DMRG).abs();
+    println!("U(1) L=32 chi=64: E = {e:.12}, dev {dev:.1e} ({:.1?})", start.elapsed());
+    assert!(dev < 1e-8);
+    assert_eq!(psi.total_charge(), 0);
+}
+
+/// Two of the Rust tests: against tenax, whose energy per site is −0.442801246303, and against the Bethe ansatz.
+#[test]
+fn idmrg_chi32_parity_with_tenax_and_bethe_ansatz() {
+    let cfg = IdmrgConfig { max_bond_dim: 32, max_sweeps: 800, ..Default::default() };
+    let start = Instant::now();
+    let res = Idmrg::run(&bulk_w_heisenberg(1.0, 1.0, 0.0), &cfg).unwrap();
+    let exact = 0.25 - std::f64::consts::LN_2;
+    let (ours, tenax) = ((res.energy_per_site - exact).abs(), (-0.442801246303 - exact).abs());
+    println!(
+        "iDMRG chi=32: e/site = {:.12}, err {ours:.2e}, tenax's {tenax:.2e}, {} sweeps ({:.1?})",
+        res.energy_per_site,
+        res.energies_per_step.len(),
+        start.elapsed()
+    );
+    assert!(res.converged);
+    assert!(ours <= tenax * 1.05 + 1e-12, "worse than tenax");
+    assert!(ours < 5e-5, "chi=32 e/site error {ours:.2e} exceeds 5e-5");
+}
+
+/// The free energy to 1e-6 at three temperatures, one of them critical.
+#[test]
+fn trg_hotrg_roadmap_ac_three_temperatures() {
+    let trg_cfg = TrgConfig { max_bond_dim: 40, num_steps: 40, svd_trunc_err: None };
+    let hotrg_cfg = TrgConfig { max_bond_dim: 24, num_steps: 40, svd_trunc_err: None };
+    for beta in [1.0 / 3.0, 0.5, ising_beta_critical()] {
+        let t = ising_tensor(beta, 1.0).unwrap();
+        let exact = ising_free_energy_exact(beta, 1.0);
+        let start = Instant::now();
+        let e1 = (Trg::free_energy(&t, beta, &trg_cfg).unwrap() - exact).abs();
+        let e2 = (Hotrg::free_energy(&t, beta, &hotrg_cfg).unwrap() - exact).abs();
+        println!("beta={beta:.6}: TRG err = {e1:.2e}, HOTRG err = {e2:.2e} ({:.1?})", start.elapsed());
+        assert!(e1 < 1e-6, "TRG beta = {beta}: err {e1:.2e} exceeds 1e-6");
+        assert!(e2 < 1e-6, "HOTRG beta = {beta}: err {e2:.2e} exceeds 1e-6");
+    }
+}
+
+/// With `Svd`, the energy comes closer to that of `Eigh` with χ = 32 as χ grows. The two are independent. The test of `ipeps`
+/// that isn't heavy has this energy as its reference.
+#[test]
+fn heisenberg_d3_energy_converges_to_that_with_eigh() {
+    let mut su = IpepsSu::<f64>::low_entanglement(3, 2, 0, 0.1, 11).unwrap();
+    let h = heisenberg_rotated_bond();
+    let start = Instant::now();
+    let (cycles, converged) = su.evolve(&two_site_gate(&h, -0.05).unwrap(), 3, 1000, 1e-11).unwrap();
+    println!("D=3 SU: {cycles} cycles, λ = {:?}", su.h_ab);
+    assert!(converged, "simple update did not converge");
+    let gate = h.reshape(&[2, 2, 2, 2]).unwrap();
+    let cfg = CtmConfig { chi: 32, max_iter: 400, projector: ProjectorMethod::Eigh, ..Default::default() };
+    let (reference, _) = su.ctm_energy(true, &gate, &cfg).unwrap();
+    println!("Eigh: {reference:.12} ({:.1?})", start.elapsed());
+    assert!((reference - (-0.663196443692)).abs() < 1e-9);
+    let mut last = f64::INFINITY;
+    for (chi, tol) in [(4, 1e-3), (9, 1e-6), (16, 3e-7), (24, 1e-8), (32, 1e-8)] {
+        let cfg = CtmConfig { chi, max_iter: 400, ..Default::default() };
+        let (e, info) = su.ctm_energy(true, &gate, &cfg).unwrap();
+        let gap = (e - reference).abs();
+        println!("χ = {chi}: e = {e:.12}, off by {gap:.1e} ({info:?}, {:.1?})", start.elapsed());
+        assert!(info.converged, "χ = {chi}: {info:?}");
+        assert!(gap < tol && gap < last, "χ = {chi}: {gap:.1e}");
+        last = gap;
+    }
+}

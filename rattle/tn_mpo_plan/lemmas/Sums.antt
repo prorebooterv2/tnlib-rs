@@ -1,0 +1,279 @@
+-- In exact arithmetic, a plan's matrix product is the sum of the terms. This holds for any numbers with the laws of a
+-- semiring, whose product needn't commute, and so not for floats.
+--
+-- Fix a row and a column of the operator, and so one of each operator at each site. Then `value site op` is one number, the
+-- entry of `op` there, times the coefficient if `op` is a `First`. The matrix at a site has the sum of its steps' values.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
+from Rattle.tn_mpo_plan.specs.Promise use Inside, paths, ways, words
+from Rattle.tn_mpo_plan.types use Op, Span, Step
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, Perm, [], foldr, map, ◌++◌, ◌∷◌
+use std.List.Perm
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub record Numbers (R : Type 0) : Type 0 where
+  pub is_set : IsSet R
+  pub nought : R
+  pub unit : R
+  pub add : R → R → R
+  pub mul : R → R → R
+  pub nought-add : (a : R) → add nought a ≡ a
+  pub add_comm : (a b : R) → add a b ≡ add b a
+  pub add_assoc : (a b c : R) → add (add a b) c ≡ add a (add b c)
+  pub nought-mul : (a : R) → mul nought a ≡ nought
+  pub mul-nought : (a : R) → mul a nought ≡ nought
+  pub mul-add : (a b c : R) → mul a (add b c) ≡ add (mul a b) (mul a c)
+  pub add-mul : (a b c : R) → mul (add a b) c ≡ add (mul a c) (mul b c)
+
+mod _ {R : Type 0} (numbers : Numbers R) (value : (site : ℕ) → Op → R) where
+  -- The entry of the matrix at a site.
+  abbrev pub entry : List Step → (site left right : ℕ) → R
+  entry [] _ _ _ = numbers.nought
+  entry (step ∷ rest) site left right =
+      numbers.add
+        (cond (eqb step.site site && eqb step.left left)
+          (cond (eqb step.right right) (value site step.op) numbers.nought) numbers.nought)
+        (entry rest site left right)
+
+  -- f 0 + .. + f (count - 1)
+  abbrev pub sum_below : (count : ℕ) → (ℕ → R) → R
+  sum_below zero _ = numbers.nought
+  sum_below (suc count) f = numbers.add (f count) (sum_below count f)
+
+  -- The entry (state, final) of the product of the matrices at `count` sites from `site` on, whose bonds have `states` states.
+  abbrev pub product : List Step → (states final count site state : ℕ) → R
+  product _ _ final zero _ state = cond (eqb state final) numbers.unit numbers.nought
+  product steps states final (suc count) site state = sum_below states λ right.
+      numbers.mul (entry steps site state right) (product steps states final count (suc site) right)
+
+  -- The product of the values along a word, and the sum of that over a list of words.
+  abbrev pub worth : (site : ℕ) → List Op → R
+  worth _ [] = numbers.unit
+  worth site (op ∷ ops) = numbers.mul (value site op) (worth (suc site) ops)
+
+  abbrev pub total : (site : ℕ) → List (List Op) → R
+  total site = foldr (λ ops sum. numbers.add (worth site ops) sum) numbers.nought
+
+  add-nought : (a : R) → numbers.add a numbers.nought ≡ a
+  add-nought a = numbers.add_comm a numbers.nought ∙ numbers.nought-add a
+
+  exchange : (a b c d : R)
+      → numbers.add (numbers.add a b) (numbers.add c d)
+        ≡ numbers.add (numbers.add a c) (numbers.add b d)
+  exchange a b c d =
+      numbers.add_assoc a b (numbers.add c d)
+      ∙ ap (numbers.add a) (
+          sym (numbers.add_assoc b c d)
+          ∙ ap (λ it. numbers.add it d) (numbers.add_comm b c)
+          ∙ numbers.add_assoc c b d)
+      ∙ sym (numbers.add_assoc a c (numbers.add b d))
+
+  same-sum : (count : ℕ) (f g : ℕ → R)
+      → ((i : ℕ) → i < count → f i ≡ g i)
+      → sum_below count f ≡ sum_below count g
+  same-sum zero _ _ _ = refl
+  same-sum (suc count) f g same =
+      ap (λ it. numbers.add it (sum_below count f)) (same count omega)
+      ∙ ap (numbers.add (g count)) (same-sum count f g λ i less. same i omega)
+
+  sum-nought : (count : ℕ) → sum_below count (λ _. numbers.nought) ≡ numbers.nought
+  sum-nought zero = refl
+  sum-nought (suc count) = numbers.nought-add _ ∙ sum-nought count
+
+  sum-add : (count : ℕ) (f g : ℕ → R)
+      → sum_below count (λ i. numbers.add (f i) (g i))
+        ≡ numbers.add (sum_below count f) (sum_below count g)
+  sum-add zero _ _ = sym (numbers.nought-add numbers.nought)
+  sum-add (suc count) f g =
+      ap (numbers.add (numbers.add (f count) (g count))) (sum-add count f g)
+      ∙ exchange (f count) (g count) (sum_below count f) (sum_below count g)
+
+  decided : (test : Bool) → (test ≡ true) ⊎ (test ≡ false)
+  decided true = inl refl
+  decided false = inr refl
+
+  sum-one : (count at : ℕ) (a : R) (f : ℕ → R)
+      → at < count
+      → sum_below count (λ i. numbers.mul (cond (eqb at i) a numbers.nought) (f i))
+        ≡ numbers.mul a (f at)
+  sum-one zero _ _ _ less = absurd omega
+  sum-one (suc count) at a f less =
+      let cases : (at < count) ⊎ (at ≡ count) = omega in
+      elim cases [
+        | inl before ↦
+            let fails : eqb at count ≡ false = grind in
+            ap
+              (λ it.
+                numbers.add (numbers.mul (cond it a numbers.nought) (f count))
+                  (sum_below count λ i. numbers.mul (cond (eqb at i) a numbers.nought) (f i)))
+              fails
+            ∙ ap
+                (λ it.
+                  numbers.add it
+                    (sum_below count λ i. numbers.mul (cond (eqb at i) a numbers.nought) (f i)))
+                (numbers.nought-mul (f count))
+            ∙ numbers.nought-add _
+            ∙ sum-one count at a f before
+        | inr here ↦
+            let holds : eqb at count ≡ true = grind in
+            ap
+              (λ it.
+                numbers.add (numbers.mul (cond it a numbers.nought) (f count))
+                  (sum_below count λ i. numbers.mul (cond (eqb at i) a numbers.nought) (f i)))
+              holds
+            ∙ ap (numbers.add (numbers.mul a (f count))) (
+                same-sum count (λ i. numbers.mul (cond (eqb at i) a numbers.nought) (f i))
+                  (λ _. numbers.nought)
+                  (λ i below.
+                    let fails : eqb at i ≡ false = grind in
+                    ap (λ it. numbers.mul (cond it a numbers.nought) (f i)) fails
+                    ∙ numbers.nought-mul (f i))
+                ∙ sum-nought count)
+            ∙ add-nought _
+            ∙ ap (λ i. numbers.mul a (f i)) (sym here)
+      ]
+
+  -- One site: a row of the matrix times a vector, as a sum over the steps.
+  walk : List Step → (site state : ℕ) → (ℕ → R) → R
+  walk [] _ _ _ = numbers.nought
+  walk (step ∷ rest) site state f =
+      numbers.add
+        (cond (eqb step.site site && eqb step.left state)
+          (numbers.mul (value site step.op) (f step.right)) numbers.nought)
+        (walk rest site state f)
+
+  row-is-walk :
+      (sites states : ℕ) (spans : List Span) (steps : List Step) (site state : ℕ) (f : ℕ → R)
+      → Inside sites states spans steps
+      → sum_below states (λ right. numbers.mul (entry steps site state right) (f right))
+        ≡ walk steps site state f
+  unfolding walk
+  row-is-walk _ states _ [] _ _ f _ =
+      same-sum states (λ right. numbers.mul numbers.nought (f right)) (λ _. numbers.nought)
+        (λ i _. numbers.nought-mul (f i))
+      ∙ sum-nought states
+  row-is-walk sites states spans (step ∷ rest) site state f inside =
+      let test : Bool = eqb step.site site && eqb step.left state in
+      let first : ℕ → R = λ right.
+        numbers.mul
+          (cond test (cond (eqb step.right right) (value site step.op) numbers.nought)
+            numbers.nought)
+          (f right) in
+      let more : ℕ → R = λ right. numbers.mul (entry rest site state right) (f right) in
+      let one : sum_below states first
+          ≡ cond test (numbers.mul (value site step.op) (f step.right)) numbers.nought =
+        elim (decided test) [
+          | inl holds ↦
+              ap
+                (λ it. sum_below states λ right.
+                  numbers.mul
+                    (cond it (cond (eqb step.right right) (value site step.op) numbers.nought)
+                      numbers.nought)
+                    (f right))
+                holds
+              ∙ sum-one states step.right (value site step.op) f inside.2
+              ∙ ap (λ it. cond it (numbers.mul (value site step.op) (f step.right)) numbers.nought)
+                  (sym holds)
+          | inr fails ↦
+              ap
+                (λ it. sum_below states λ right.
+                  numbers.mul
+                    (cond it (cond (eqb step.right right) (value site step.op) numbers.nought)
+                      numbers.nought)
+                    (f right))
+                fails
+              ∙ same-sum states (λ right. numbers.mul numbers.nought (f right))
+                  (λ _. numbers.nought) (λ i _. numbers.nought-mul (f i))
+              ∙ sum-nought states
+              ∙ ap (λ it. cond it (numbers.mul (value site step.op) (f step.right)) numbers.nought)
+                  (sym fails)
+        ] in
+      same-sum states (λ right. numbers.mul (entry (step ∷ rest) site state right) (f right))
+        (λ right. numbers.add (first right) (more right)) (λ i _. numbers.add-mul _ _ (f i))
+      ∙ sum-add states first more
+      ∙ ap (λ it. numbers.add it (sum_below states more)) one
+      ∙ ap
+          (numbers.add (cond test (numbers.mul (value site step.op) (f step.right)) numbers.nought))
+          (row-is-walk sites states spans rest site state f inside.4)
+
+  total-append : (site : ℕ) (one other : List (List Op))
+      → total site (one ++ other) ≡ numbers.add (total site one) (total site other)
+  total-append _ [] _ = sym (numbers.nought-add _)
+  total-append site (ops ∷ one) other =
+      ap (numbers.add (worth site ops)) (total-append site one other)
+      ∙ sym (numbers.add_assoc _ _ _)
+
+  total-longer : (site : ℕ) (op : Op) (list : List (List Op))
+      → total site (map (λ ops. op ∷ ops) list)
+        ≡ numbers.mul (value site op) (total (suc site) list)
+  total-longer _ _ [] = sym (numbers.mul-nought _)
+  total-longer site op (ops ∷ list) =
+      ap (numbers.add (worth site (op ∷ ops))) (total-longer site op list)
+      ∙ sym (numbers.mul-add _ _ _)
+
+  walk-is-ways : (steps : List Step) (site state : ℕ) (after : ℕ → List (List Op)) (f : ℕ → R)
+      → ((right : ℕ) → f right ≡ total (suc site) (after right))
+      → walk steps site state f ≡ total site (ways steps site state after)
+  unfolding walk
+  walk-is-ways [] _ _ _ _ _ = refl
+  walk-is-ways (step ∷ rest) site state after f same =
+      let test : Bool = eqb step.site site && eqb step.left state in
+      let here : cond test (numbers.mul (value site step.op) (f step.right)) numbers.nought
+          ≡ total site (cond test (map (λ ops. step.op ∷ ops) (after step.right)) []) =
+        elim (decided test) [
+          | inl holds ↦
+              ap (λ it. cond it (numbers.mul (value site step.op) (f step.right)) numbers.nought)
+                holds
+              ∙ ap (numbers.mul (value site step.op)) (same step.right)
+              ∙ sym (total-longer site step.op (after step.right))
+              ∙ ap (λ it. total site (cond it (map (λ ops. step.op ∷ ops) (after step.right)) []))
+                  (sym holds)
+          | inr fails ↦
+              ap (λ it. cond it (numbers.mul (value site step.op) (f step.right)) numbers.nought)
+                fails
+              ∙ ap (λ it. total site (cond it (map (λ ops. step.op ∷ ops) (after step.right)) []))
+                  (sym fails)
+        ] in
+      ap (λ it. numbers.add it (walk rest site state f)) here
+      ∙ ap (numbers.add (total site (cond test (map (λ ops. step.op ∷ ops) (after step.right)) [])))
+          (walk-is-ways rest site state after f same)
+      ∙ sym (
+          total-append site (cond test (map (λ ops. step.op ∷ ops) (after step.right)) [])
+            (ways rest site state after))
+
+  product-is-paths : (sites states final : ℕ) (spans : List Span) (steps : List Step)
+      → Inside sites states spans steps
+      → (count site state : ℕ)
+      → product steps states final count site state
+        ≡ total site (paths steps final count site state)
+  product-is-paths _ _ final _ _ _ zero site state = elim (decided (eqb state final)) [
+    | inl holds ↦
+        ap (λ it. cond it numbers.unit numbers.nought) holds
+        ∙ sym (add-nought numbers.unit)
+        ∙ ap (λ it. total site (cond it [ [] ] [])) (sym holds)
+    | inr fails ↦
+        ap (λ it. cond it numbers.unit numbers.nought) fails
+        ∙ ap (λ it. total site (cond it [ [] ] [])) (sym fails)
+  ]
+  product-is-paths sites states final spans steps inside (suc count) site state =
+      row-is-walk sites states spans steps site state (product steps states final count (suc site))
+        inside
+      ∙ walk-is-ways steps site state (paths steps final count (suc site))
+          (product steps states final count (suc site))
+          (product-is-paths sites states final spans steps inside count (suc site))
+
+  -- What the clauses `paths` and `inside` of `plan` say together.
+  pub is_sum_of_terms : (sites channels : ℕ) (spans : List Span) (steps : List Step)
+      → Inside sites (channels + 2) spans steps
+      → Perm (paths steps (channels + 1) sites 0 0) (words sites 0 spans)
+      → product steps (channels + 2) (channels + 1) sites 0 0 ≡ total 0 (words sites 0 spans)
+  is_sum_of_terms sites channels spans steps inside perm =
+      product-is-paths sites (channels + 2) (channels + 1) spans steps inside sites 0 0
+      ∙ Perm.foldr-eq numbers.is_set (λ ops sum. numbers.add (worth 0 ops) sum)
+          (λ one other sum.
+            sym (numbers.add_assoc _ _ _)
+            ∙ ap (λ it. numbers.add it sum) (numbers.add_comm _ _)
+            ∙ numbers.add_assoc _ _ _)
+          perm numbers.nought

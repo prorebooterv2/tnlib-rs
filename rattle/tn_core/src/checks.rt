@@ -1,0 +1,56 @@
+//! Shows that this build's run-time checks still stop the program, though nothing is proved.
+
+use std::hint::black_box;
+
+#[test]
+#[should_panic(expected = "a false claim")]
+fn a_false_assert_panics() {
+    assert!(black_box(1) == 2, "a false claim");
+}
+
+#[test]
+#[should_panic]
+fn a_false_assert_eq_panics() {
+    assert_eq!(black_box(1), 2);
+}
+
+#[test]
+#[should_panic]
+fn an_index_past_the_end_panics() {
+    let list = black_box(vec![1.0f64, 2.0]);
+    black_box(list[black_box(2)]);
+}
+
+#[test]
+#[should_panic]
+fn a_write_past_the_end_panics() {
+    let mut list = black_box(vec![1.0f64, 2.0]);
+    list[black_box(2)] = 3.0;
+    black_box(list);
+}
+
+#[test]
+#[should_panic]
+fn a_range_past_the_end_panics() {
+    let list = black_box(vec![1.0f64, 2.0]);
+    black_box(&list[1..black_box(3)]);
+}
+
+#[test]
+#[should_panic]
+fn an_overflow_panics() {
+    black_box(black_box(usize::MAX) + black_box(1));
+}
+
+#[test]
+#[should_panic]
+fn a_product_that_overflows_panics() {
+    black_box(black_box(1usize << 32) * black_box(1usize << 32));
+}
+
+#[test]
+#[should_panic]
+fn an_unwrap_of_none_panics() {
+    let nothing: Option<usize> = black_box(None);
+    black_box(nothing.unwrap());
+}

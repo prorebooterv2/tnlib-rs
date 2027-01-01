@@ -1,0 +1,148 @@
+//! The eigenvalues and eigenvectors of a general complex matrix.
+//!
+//! `hessenberg` takes the matrix to one with zeros below its subdiagonal, and `schur` takes that one to a triangular
+//! matrix T, whose diagonal has the eigenvalues. Here T's eigenvectors come from back substitution, in blocks.
+
+mod hessenberg;
+mod schur;
+
+use crate::numbers::{Factor, Number, Numbers, Scale, View, Workspace, axpy, gemm_add, squares};
+use crate::reflect::apply_reflectors;
+use crate::scalar::{LinalgReal, LinalgScalar};
+use crate::svd::SvdError;
+use tn_core::Scalar;
+
+/// Rows and columns that back substitution takes at a time.
+const BLOCK: usize = 32;
+
+/// `A · V = V · diag(values)`, with V row by row. Each column of V has norm 1.
+#[derive(Debug)]
+pub struct Factors<T> {
+    pub values: Vec<T>,
+    pub vectors: Vec<T>,
+}
+
+/// Decomposes `a`, which has `n` rows of `n` complex numbers.
+///
+/// If the matrix is defective, some eigenvectors are parallel, up to rounding.
+pub fn decompose<T: LinalgScalar>(n: usize, a: &[T]) -> Result<Factors<T>, SvdError> {
+    assert!(T::IS_COMPLEX && n.checked_mul(n) == Some(a.len()));
+    if n == 0 {
+        return Ok(Factors { values: Vec::new(), vectors: Vec::new() });
+    }
+    let mut h = Numbers::<T::Part>::from_scalars(a).transposed(n, n);
+    let Some(scale) = Scale::to_one(h.view()) else {
+        return Err(SvdError::NoConvergence);
+    };
+    scale.apply(&mut h.view_mut());
+
+    let mut space = Workspace::new();
+    let mut z = Numbers::zeros(n * n, true);
+    for i in 0..n {
+        z.re[i * n + i] = <T::Part as Scalar>::one();
+    }
+    let hessenberg::Reduced { below, taus } = hessenberg::reduce(n, &mut h, &mut space);
+    apply_reflectors(h.view(), n, 1, &taus, &mut z, true, &mut space);
+    for k in 0..n - 1 {
+        h.range_mut(k * n + k + 1, (k + 1) * n).clear();
+        h.re[k * n + k + 1] = below[k];
+    }
+    schur::decompose(n, &mut h, &mut z, &mut space)?;
+
+    let mut values = Numbers::zeros(n, true);
+    for k in 0..n {
+        values.view_mut().set(k, h.view().get(k * n + k));
+    }
+    let vectors = triangular_vectors(n, h, &values, z, &mut space);
+    scale.inverse().apply(&mut values.view_mut());
+    Ok(Factors { values: values.into_scalars(), vectors: vectors.transposed(n, n).into_scalars() })
+}
+
+/// The eigenvectors of the upper triangular `t`, multiplied by `z`. The columns of all three are contiguous.
+fn triangular_vectors<R: LinalgReal>(
+    n: usize,
+    t: Numbers<R>,
+    values: &Numbers<R>,
+    z: Numbers<R>,
+    space: &mut Workspace<R>,
+) -> Numbers<R> {
+    let (t, z) = (Factor::new(t), Factor::new(z));
+    let mut vectors = Numbers::zeros(n * n, true);
+    let mut x = Numbers::zeros(n * BLOCK, true);
+    let mut minus_x = Numbers::zeros(BLOCK * BLOCK, true);
+    let mut start = 0;
+    while start < n {
+        // Vector k has a 1 in row k, and zeros below. T's column k is the right side for the rows above, of which those
+        // above the block get it from the matrix product.
+        let end = (start + BLOCK).min(n);
+        let count = end - start;
+        x.view_mut().clear();
+        for k in start..end {
+            let mut column = x.range_mut((k - start) * n, (k - start + 1) * n);
+            let mut above = column.range_mut(start, k);
+            above.copy_from(t.numbers.range(k * n + start, k * n + k));
+            above.negate();
+            column.set(k, Number::real(R::one()));
+        }
+        let mut to = end;
+        while to > 0 {
+            let from = (to - 1) / BLOCK * BLOCK;
+            for k in start..end {
+                let mut column = x.range_mut((k - start) * n, (k - start) * n + k + 1);
+                solve_rows(t.numbers.view(), n, from, to.min(k), values.view().get(k), &mut column);
+                let mut minus = minus_x.range_mut((k - start) * BLOCK, (k - start) * BLOCK + to - from);
+                minus.copy_from(x.range((k - start) * n + from, (k - start) * n + to));
+                minus.negate();
+            }
+            gemm_add(
+                count, to - from, from, minus_x.view(), BLOCK, &t, from * n, n, &mut x.view_mut(), n, space,
+            );
+            to = from;
+        }
+
+        let mut out = vectors.range_mut(start * n, end * n);
+        gemm_add(count, end, n, x.view(), n, &z, 0, n, &mut out, n, space);
+        for i in 0..count {
+            let mut vector = out.range_mut(i * n, (i + 1) * n);
+            let size = squares(vector.view()).sqrt();
+            vector.scale(Number::real(R::one() / size));
+        }
+        start = end;
+    }
+    vectors
+}
+
+/// Solves `(T - value) x = b` for the rows `from..to`, where `x` has `b`, and what is below is done. Row by row upwards, it
+/// subtracts what it finds from the rows above it, down to `from`.
+///
+/// Near a multiple eigenvalue, the solution can be too large for its type. So all of `x` is scaled when it grows.
+fn solve_rows<R: LinalgReal>(
+    t: View<R>,
+    n: usize,
+    from: usize,
+    to: usize,
+    value: Number<R>,
+    x: &mut crate::numbers::ViewMut<R>,
+) {
+    let large = R::one() / R::tiny().sqrt();
+    // The numbers in T are at most about 1 in size, and errors in it are of this size. So no smaller gap means anything.
+    let smallest = R::from_f64(R::epsilon());
+    for j in (from..to).rev() {
+        let mut gap = t.get(j * n + j) - value;
+        if gap.re.abs() + gap.im.abs() < smallest {
+            gap = Number::real(smallest);
+        }
+        let mut found = x.get(j) * gap.inverse();
+        let size = found.re.abs() + found.im.abs();
+        if size > large {
+            x.scale(Number::real(R::one() / size));
+            found = found.scale(R::one() / size);
+        }
+        x.set(j, found);
+        let above = t.range(j * n + from, j * n + j);
+        axpy(above, found.scale(-R::one()), &mut x.range_mut(from, j));
+    }
+}
+
+#[cfg(test)]
+mod tests;

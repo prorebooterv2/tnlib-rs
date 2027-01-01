@@ -1,0 +1,6 @@
+"""An experimental, unproved Rattle version of tnlib-rs. README.md says how to build it."""
+
+module(name = "tnlib_rattle")
+
+# There is no released version. user.bazelrc, which git ignores, says where your clone is.
+bazel_dep(name = "rattle")

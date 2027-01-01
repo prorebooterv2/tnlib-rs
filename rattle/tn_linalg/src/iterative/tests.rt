@@ -1,0 +1,202 @@
+//! The Rust crate's tests, with their tolerances, and then some of our own.
+
+use super::*;
+use num_complex::Complex64;
+use std::cell::Cell;
+use tn_core::matmul;
+
+/// A dense matrix as an operator on tensors of rank 1. It counts its products.
+struct MatOp<T: LinalgScalar> {
+    matrix: Tensor<T>,
+    count: Cell<usize>,
+}
+
+impl<T: LinalgScalar> MatOp<T> {
+    fn new(matrix: Tensor<T>) -> Self {
+        MatOp { matrix, count: Cell::new(0) }
+    }
+}
+
+impl<T: LinalgScalar> LinearOp<T> for MatOp<T> {
+    type V = Tensor<T>;
+    fn matvec(&self, v: &Tensor<T>) -> Tensor<T> {
+        self.count.set(self.count.get() + 1);
+        let n = v.len();
+        let col = v.reshape(&[n, 1]).unwrap();
+        matmul(&self.matrix, &col).unwrap().reshape(&[n]).unwrap()
+    }
+}
+
+fn sym_matrix(n: usize, seed: u64) -> Tensor<f64> {
+    let g = Tensor::<f64>::rand_normal(&[n, n], seed);
+    (&g + &g.t().contiguous()).scale(0.5)
+}
+
+fn hermitian_matrix(n: usize, seed: u64) -> Tensor<Complex64> {
+    let g = Tensor::<Complex64>::rand_normal(&[n, n], seed);
+    (&g + &g.conj().t().contiguous()).scale(Complex64::new(0.5, 0.0))
+}
+
+#[test]
+fn lanczos_ground_matches_dense_eigh() {
+    let n = 40;
+    let a = sym_matrix(n, 7);
+    let want = eigh(&a).unwrap().values.get(&[0]).unwrap(); // ascending, so the ground state is first
+    let v0 = Tensor::<f64>::rand_normal(&[n], 1);
+    let op = MatOp::new(a);
+    let r = lanczos_ground(&op, &v0, 200, 1e-12).unwrap();
+    assert!((r.eigenvalue - want).abs() < 1e-10, "dev {}", (r.eigenvalue - want).abs());
+    // residual ‖A v − λ v‖ small, and v normalized
+    let av = op.matvec(&r.eigenvector);
+    let res = Tensor::norm(&(&av - &Tensor::scale(&r.eigenvector, r.eigenvalue)));
+    assert!(res < 1e-8, "residual {res}");
+    assert!((Tensor::norm(&r.eigenvector) - 1.0).abs() < 1e-10);
+}
+
+#[test]
+fn lanczos_ground_complex_hermitian() {
+    let n = 24;
+    let a = hermitian_matrix(n, 9);
+    let want = eigh(&a).unwrap().values.get(&[0]).unwrap();
+    let v0 = Tensor::<Complex64>::rand_normal(&[n], 2);
+    let r = lanczos_ground(&MatOp::new(a), &v0, 150, 1e-12).unwrap();
+    assert!((r.eigenvalue - want).abs() < 1e-10);
+}
+
+#[test]
+fn lanczos_expm_imaginary_time_matches_dense() {
+    let n = 30;
+    let a = sym_matrix(n, 21);
+    let v0 = Tensor::<f64>::rand_normal(&[n], 3);
+    let tau = -0.7f64;
+    let got = lanczos_expm(&MatOp::new(a.clone()), &v0, tau, 60, 1e-13).unwrap();
+    // dense reference: U exp(tau Λ) Uᵀ v0
+    let e = eigh(&a).unwrap();
+    let ut_v = matmul(&e.vectors.t().contiguous(), &v0.reshape(&[n, 1]).unwrap()).unwrap();
+    let mut scaled = Tensor::<f64>::zeros(&[n, 1]);
+    for i in 0..n {
+        let w = e.values.get(&[i]).unwrap();
+        scaled.set(&[i, 0], (tau * w).exp() * ut_v.get(&[i, 0]).unwrap()).unwrap();
+    }
+    let want = matmul(&e.vectors, &scaled).unwrap().reshape(&[n]).unwrap();
+    assert!(Tensor::norm(&(&got - &want)) < 1e-9 * (1.0 + Tensor::norm(&want)));
+}
+
+#[test]
+fn lanczos_expm_real_time_complex_matches_dense() {
+    let n = 20;
+    let a = hermitian_matrix(n, 31);
+    let v0 = Tensor::<Complex64>::rand_normal(&[n], 4);
+    let tau = Complex64::new(0.0, -0.5); // exp(-i H t)
+    let got = lanczos_expm(&MatOp::new(a.clone()), &v0, tau, 60, 1e-13).unwrap();
+    let e = eigh(&a).unwrap();
+    let uh_v = matmul(&e.vectors.conj().t().contiguous(), &v0.reshape(&[n, 1]).unwrap()).unwrap();
+    let mut scaled = Tensor::<Complex64>::zeros(&[n, 1]);
+    for i in 0..n {
+        let w = e.values.get(&[i]).unwrap();
+        let phase = (tau * Complex64::new(w, 0.0)).exp();
+        scaled.set(&[i, 0], phase * uh_v.get(&[i, 0]).unwrap()).unwrap();
+    }
+    let want = matmul(&e.vectors, &scaled).unwrap().reshape(&[n]).unwrap();
+    assert!(Tensor::norm(&(&got - &want)) < 1e-9 * (1.0 + Tensor::norm(&want)));
+    // unitarity: norm preserved under real-time evolution
+    assert!((Tensor::norm(&got) - Tensor::norm(&v0)).abs() < 1e-9);
+}
+
+#[test]
+fn arnoldi_dominant_matches_dense_eig() {
+    let n = 25;
+    // well-separated dominant eigenvalue: random + strong diagonal shift
+    let mut a = Tensor::<Complex64>::rand_normal(&[n, n], 41).scale(Complex64::new(0.3, 0.0));
+    a.set(&[0, 0], Complex64::new(5.0, 0.0)).unwrap();
+    let de = eig(&a).unwrap();
+    let mut want = Complex64::new(0.0, 0.0);
+    for i in 0..n {
+        let l = de.values.get(&[i]).unwrap();
+        if l.norm() > want.norm() {
+            want = l;
+        }
+    }
+    let v0 = Tensor::<Complex64>::rand_normal(&[n], 5);
+    let op = MatOp::new(a);
+    let r = arnoldi_dominant(&op, &v0, 60, 1e-10).unwrap();
+    assert!((r.eigenvalue - want).norm() < 1e-8, "dev {}", (r.eigenvalue - want).norm());
+    let av = op.matvec(&r.eigenvector);
+    assert!(Tensor::norm(&(&av - &Tensor::scale(&r.eigenvector, r.eigenvalue))) < 1e-7);
+    assert!(arnoldi_dominant(&op, &Tensor::zeros(&[n]), 60, 1e-10).is_err());
+}
+
+/// I + 0.1 R, for a random R.
+fn well_conditioned(n: usize) -> Tensor<f64> {
+    let mut a = Tensor::<f64>::rand_normal(&[n, n], 51).scale(0.1);
+    for i in 0..n {
+        let d = a.get(&[i, i]).unwrap();
+        a.set(&[i, i], d + 1.0).unwrap();
+    }
+    a
+}
+
+#[test]
+fn gmres_solves_well_conditioned_system() {
+    let n = 40;
+    let op = MatOp::new(well_conditioned(n));
+    let b = Tensor::<f64>::rand_normal(&[n], 6);
+    let x = gmres(&op, &b, None, 30, 10, 1e-10).unwrap();
+    let r = Tensor::norm(&(&op.matvec(&x) - &b)) / Tensor::norm(&b);
+    assert!(r < 1e-8, "relative residual {r}");
+}
+
+#[test]
+fn lanczos_of_an_operator_with_nan_is_an_error() {
+    for n in [1, 2, 5] {
+        let op = MatOp::new(Tensor::<f64>::full(&[n, n], f64::NAN));
+        let v0 = Tensor::<f64>::ones(&[n]);
+        assert!(lanczos_ground(&op, &v0, 30, 1e-12).is_err());
+        assert!(lanczos_expm(&op, &v0, -0.5, 30, 1e-12).is_err());
+    }
+}
+
+#[test]
+fn gmres_takes_more_steps_than_single_precision_has_dimensions() {
+    for n in 1..12 {
+        let a = Tensor::<f32>::from_vec(well_conditioned(n).iter_logical().map(|x| x as f32).collect(), &[n, n]);
+        let op = MatOp::new(a.unwrap());
+        let b = Tensor::<f32>::rand_normal(&[n], 6);
+        let x = gmres(&op, &b, None, 30, 10, 1e-5).unwrap();
+        let r = Tensor::norm(&(&op.matvec(&x) - &b)) / Tensor::norm(&b);
+        assert!(r < 1e-5, "relative residual {r}");
+    }
+}
+
+#[test]
+fn views_give_the_same_as_contiguous_tensors() {
+    let (a, b) = (Tensor::<Complex64>::rand_normal(&[5, 7], 1), Tensor::<Complex64>::rand_normal(&[5, 7], 2));
+    let (x, y) = (a.t(), b.t());
+    let (u, v) = (x.contiguous(), y.contiguous());
+    let s = Complex64::new(0.3, -0.8);
+    assert_eq!(x.dot(&y), u.dot(&v));
+    assert_eq!(KrylovVector::norm(&x), KrylovVector::norm(&u));
+    let equal = |p: Tensor<Complex64>, q: Tensor<Complex64>| p.iter_logical().zip(q.iter_logical()).all(|(p, q)| p == q);
+    assert!(equal(KrylovVector::scale(&x, s), KrylovVector::scale(&u, s)));
+    assert!(equal(x.axpy(s, &y), u.axpy(s, &v)));
+}
+
+#[test]
+fn zero_vectors_and_too_few_steps() {
+    let op = MatOp::new(sym_matrix(6, 1));
+    let zero = Tensor::<f64>::zeros(&[6]);
+    assert!(matches!(lanczos_ground(&op, &zero, 10, 1e-10), Err(TnError::Backend(_))));
+    assert_eq!(Tensor::norm(&lanczos_expm(&op, &zero, 1.0, 10, 1e-10).unwrap()), 0.0);
+    assert_eq!(Tensor::norm(&gmres(&op, &zero, None, 5, 5, 1e-10).unwrap()), 0.0);
+    let b = Tensor::<f64>::rand_normal(&[6], 6);
+    assert!(matches!(gmres(&op, &b, None, 1, 2, 1e-14), Err(TnError::Backend(_))));
+    assert!(lanczos_ground(&op, &b, 0, 1e-10).is_err());
+}
+
+/// An eigenvector exhausts the space at once.
+#[test]
+fn lanczos_stops_when_the_space_is_exhausted() {
+    let op = MatOp::new(Tensor::<f64>::ones(&[8, 8]));
+    let r = lanczos_ground(&op, &Tensor::ones(&[8]), 100, 1e-12).unwrap();
+    assert!((r.eigenvalue - 8.0).abs() < 1e-13 && op.count.get() == 1);
+}

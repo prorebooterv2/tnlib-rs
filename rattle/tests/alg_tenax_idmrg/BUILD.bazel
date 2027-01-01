@@ -1,0 +1,21 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# src/lib.rs is a link to the Rust crate's test, which this compiles as it is. Its test is marked `#[ignore]`, so this only
+# shows that it compiles. `alg_heavy` runs it.
+rattle_library(
+    name = "alg_tenax_idmrg",
+    proved = False,
+    deps = [
+        "//tn_alg",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "alg_tenax_idmrg_test",
+    size = "small",
+    crate = ":alg_tenax_idmrg",
+    o3 = True,
+    proved = False,
+    whole_program = True,
+)

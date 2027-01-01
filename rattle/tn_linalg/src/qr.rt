@@ -1,0 +1,132 @@
+//! The QR decomposition by blocks of Householder reflectors, on one thread.
+
+use crate::numbers::{Number, Numbers, Scale, Workspace};
+use crate::reflect::{Block, SMALL, apply_reflectors, reflect, reflect_columns};
+use crate::scalar::{LinalgReal, LinalgScalar};
+use tn_core::Scalar;
+
+/// Columns that are factored before the rest of the matrix is updated.
+const BLOCK: usize = 24;
+/// Columns that are factored one at a time.
+const LEAF: usize = 8;
+
+/// `A = Q R`, with both row by row. For an `m` by `n` matrix, Q has `min(m, n)` columns, and R as many rows.
+pub struct Factors<T> {
+    pub q: Vec<T>,
+    pub r: Vec<T>,
+}
+
+/// The thin QR decomposition of `a`, which has `m` rows of `n` numbers. A number that isn't finite spreads to the
+/// factors.
+pub fn decompose<T: LinalgScalar>(m: usize, n: usize, a: &[T]) -> Factors<T> {
+    assert!(m.checked_mul(n) == Some(a.len()));
+    if m == 0 || n == 0 {
+        return Factors { q: Vec::new(), r: Vec::new() };
+    }
+    let k = m.min(n);
+    let mut b = Numbers::<T::Part>::from_scalars(a).transposed(m, n);
+    let scale = Scale::to_one(b.view()).unwrap_or(Scale::none());
+    scale.apply(&mut b.view_mut());
+    let mut space = Workspace::new();
+    let Reflected { diagonal, taus } = factor(m, n, &mut b, &mut space);
+
+    let mut r = upper_triangle(m, n, &b, &diagonal);
+    scale.inverse().apply(&mut r.view_mut());
+    let mut q = Numbers::zeros(k * m, b.is_complex());
+    for i in 0..k {
+        q.re[i * m + i] = <T::Part as Scalar>::one();
+    }
+    apply_reflectors(b.view(), m, 0, &taus, &mut q, true, &mut space);
+    Factors { q: q.transposed(k, m).into_scalars(), r: r.transposed(n, k).into_scalars() }
+}
+
+pub struct Reflected<R> {
+    /// The diagonal of R, which is real.
+    pub diagonal: Vec<R>,
+    pub taus: Vec<Number<R>>,
+}
+
+/// Takes `b`, whose `n` columns of `rows` numbers are contiguous, to R above its diagonal, and reflector `k` in column
+/// `k`, from the diagonal on.
+pub fn factor<R: LinalgReal>(
+    rows: usize,
+    n: usize,
+    b: &mut Numbers<R>,
+    space: &mut Workspace<R>,
+) -> Reflected<R> {
+    let k = rows.min(n);
+    let mut reflected = Reflected { diagonal: vec![R::zero(); k], taus: vec![Number::real(R::zero()); k] };
+    // Small matrices are factored one column at a time.
+    let width = if rows <= SMALL { k } else { BLOCK.min(k) };
+    let mut block = Block::new(rows, width, n, b.is_complex());
+    let mut start = 0;
+    while start < k {
+        let end = (start + width).min(k);
+        reflect_block(rows, start, end, b, &mut reflected, &mut block, space);
+        update(rows, start, end, n, b, &reflected, &mut block, space);
+        start = end;
+    }
+    reflected
+}
+
+/// Applies the reflectors of the columns `start..end` to the columns `end..to`.
+fn update<R: LinalgReal>(
+    rows: usize,
+    start: usize,
+    end: usize,
+    to: usize,
+    b: &mut Numbers<R>,
+    reflected: &Reflected<R>,
+    block: &mut Block<R>,
+    space: &mut Workspace<R>,
+) {
+    if end < to {
+        block.load(b.view(), rows, start, start, &reflected.taus[start..end], space);
+        block.apply(true, to - end, &mut b.tail_mut(end * rows + start), rows, space);
+    }
+}
+
+fn reflect_block<R: LinalgReal>(
+    rows: usize,
+    start: usize,
+    end: usize,
+    b: &mut Numbers<R>,
+    reflected: &mut Reflected<R>,
+    block: &mut Block<R>,
+    space: &mut Workspace<R>,
+) {
+    if end - start > LEAF && rows > SMALL {
+        let middle = start + (end - start) / 2;
+        reflect_block(rows, start, middle, b, reflected, block, space);
+        update(rows, start, middle, end, b, reflected, block, space);
+        reflect_block(rows, middle, end, b, reflected, block, space);
+        return;
+    }
+    for j in start..end {
+        let (mut done, mut rest) = b.split_at_mut((j + 1) * rows);
+        let mut u = done.tail_mut(j * rows + j);
+        let (value, tau) = reflect(&mut u);
+        reflected.diagonal[j] = value;
+        reflected.taus[j] = tau;
+        if j + 1 < end {
+            reflect_columns(u.view(), tau.conj(), &mut rest.tail_mut(j), rows, end - j - 1);
+        }
+    }
+}
+
+/// R alone, with zeros below its diagonal, as `n` columns of `min(rows, n)` numbers.
+pub fn upper_triangle<R: LinalgReal>(rows: usize, n: usize, b: &Numbers<R>, diagonal: &[R]) -> Numbers<R> {
+    let k = rows.min(n);
+    let mut r = Numbers::zeros(n * k, b.is_complex());
+    for j in 0..n {
+        let count = j.min(k);
+        r.range_mut(j * k, j * k + count).copy_from(b.range(j * rows, j * rows + count));
+        if j < k {
+            r.re[j * k + j] = diagonal[j];
+        }
+    }
+    r
+}
+
+#[cfg(test)]
+mod tests;

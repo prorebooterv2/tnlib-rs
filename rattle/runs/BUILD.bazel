@@ -1,0 +1,15 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "runs",
+    o3 = True,
+    proved = False,
+    whole_program = True,
+    deps = [
+        "//num_complex",
+        "//tn_alg",
+        "//tn_core",
+        "//tn_sym",
+        "@rattle//library/std",
+    ],
+)

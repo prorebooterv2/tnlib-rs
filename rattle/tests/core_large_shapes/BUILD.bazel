@@ -1,0 +1,20 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# A port of crates/tn-core/tests/large_shapes.rs, which catches panics.
+rattle_library(
+    name = "core_large_shapes",
+    proved = False,
+    deps = [
+        "//tn_core",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "core_large_shapes_test",
+    size = "small",
+    crate = ":core_large_shapes",
+    o3 = True,
+    proved = False,
+    whole_program = True,
+)

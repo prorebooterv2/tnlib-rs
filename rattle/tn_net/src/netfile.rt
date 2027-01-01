@@ -1,0 +1,166 @@
+//! Network files: a text that names tensors and the labels of their axes, to be filled in and contracted many times. The
+//! format is that of tenax (docs/refs/m06-netfile.md).
+
+use crate::labeled::{LabeledTensor, contract};
+use crate::refuse;
+use std::collections::HashMap;
+use tn_core::{GemmScalar, Tensor, TnError};
+
+/// What a network file says.
+#[derive(Debug, Clone)]
+pub struct NetSpec {
+    /// Each tensor's name and labels, in the file's order.
+    pub tensors: Vec<(String, Vec<String>)>,
+    /// The labels of the result, if there is a `TOUT` line. An empty line gives an empty list, for a scalar.
+    pub tout: Option<Vec<String>>,
+    /// The text of the `ORDER` line, whose names are checked. `launch` doesn't follow it.
+    pub order: Option<String>,
+}
+
+fn split_labels(text: &str) -> Vec<String> {
+    let mut labels = Vec::new();
+    for part in text.split(',') {
+        let label = part.trim();
+        if !label.is_empty() {
+            labels.push(label.to_string());
+        }
+    }
+    labels
+}
+
+/// Reads a network file. In `TOUT`, a `;` counts as a `,`, as in Cytnx's files.
+pub fn parse_netfile(source: &str) -> Result<NetSpec, TnError> {
+    let mut spec = NetSpec { tensors: Vec::new(), tout: None, order: None };
+    for raw in source.lines() {
+        let line = raw.trim();
+        if !line.is_empty() && !line.starts_with('#') {
+            read_line(line, &mut spec)?;
+        }
+    }
+    check_labels(&spec)?;
+    check_order(&spec)?;
+    Ok(spec)
+}
+
+fn read_line(line: &str, spec: &mut NetSpec) -> Result<(), TnError> {
+    let Some((head, rest)) = line.split_once(':') else {
+        return refuse(format!("expected 'Name: labels' line, got {line:?}"));
+    };
+    let name = head.trim();
+    if name == "TOUT" {
+        if spec.tout.is_some() {
+            return refuse("duplicate TOUT line".to_string());
+        }
+        spec.tout = Some(split_labels(&rest.replace(';', ",")));
+    } else if name == "ORDER" {
+        if spec.order.is_some() {
+            return refuse("duplicate ORDER line".to_string());
+        }
+        spec.order = Some(rest.trim().to_string());
+    } else {
+        if name.is_empty() {
+            return refuse(format!("empty tensor name in {line:?}"));
+        }
+        if has_tensor(spec, name) {
+            return refuse(format!("duplicate tensor name {name:?}"));
+        }
+        spec.tensors.push((name.to_string(), split_labels(rest)));
+    }
+    Ok(())
+}
+
+fn has_tensor(spec: &NetSpec, name: &str) -> bool {
+    spec.tensors.iter().any(|entry| entry.0.as_str() == name)
+}
+
+/// A label may occur twice, and those of `TOUT` have to occur.
+fn check_labels(spec: &NetSpec) -> Result<(), TnError> {
+    let mut counts: Vec<(&str, usize)> = Vec::new();
+    for entry in &spec.tensors {
+        for label in &entry.1 {
+            match counts.iter().position(|count| count.0 == label.as_str()) {
+                Some(at) => counts[at].1 += 1,
+                None => counts.push((label.as_str(), 1)),
+            }
+        }
+    }
+    for &(label, count) in &counts {
+        if count > 2 {
+            return refuse(format!("label {label:?} appears on {count} tensors (max 2)"));
+        }
+    }
+    if let Some(output) = &spec.tout {
+        for label in output {
+            if !counts.iter().any(|count| count.0 == label.as_str()) {
+                return refuse(format!("TOUT label {label:?} not on any tensor"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_order(spec: &NetSpec) -> Result<(), TnError> {
+    let Some(order) = &spec.order else {
+        return Ok(());
+    };
+    for part in order.split(|c: char| c == '(' || c == ')' || c == ',') {
+        let name = part.trim();
+        if !name.is_empty() && !has_tensor(spec, name) {
+            return refuse(format!("ORDER references unknown tensor {name:?}"));
+        }
+    }
+    Ok(())
+}
+
+/// A network with a slot for each tensor. The order of the contractions is `einsum`'s, and not that of an `ORDER` line.
+#[derive(Debug, Clone)]
+pub struct NetworkBlueprint<T> {
+    spec: NetSpec,
+    slots: HashMap<String, Tensor<T>>,
+}
+
+impl<T: GemmScalar> NetworkBlueprint<T> {
+    pub fn new(source: &str) -> Result<Self, TnError> {
+        Ok(NetworkBlueprint { spec: parse_netfile(source)?, slots: HashMap::new() })
+    }
+
+    /// In the file's order.
+    pub fn tensor_names(&self) -> Vec<&str> {
+        self.spec.tensors.iter().map(|entry| entry.0.as_str()).collect()
+    }
+
+    /// Fills a slot, or replaces what is in it.
+    pub fn put_tensor(&mut self, name: &str, t: Tensor<T>) -> Result<(), TnError> {
+        let Some(entry) = self.spec.tensors.iter().find(|entry| entry.0.as_str() == name) else {
+            return refuse(format!("unknown tensor name {name:?}"));
+        };
+        if t.ndim() != entry.1.len() {
+            return refuse(format!(
+                "tensor {name:?} has rank {} but blueprint expects {}",
+                t.ndim(),
+                entry.1.len()
+            ));
+        }
+        self.slots.insert(name.to_string(), t);
+        Ok(())
+    }
+
+    /// Contracts the network. Every slot has to be filled.
+    pub fn launch(&self) -> Result<LabeledTensor<T>, TnError> {
+        let mut labeled = Vec::with_capacity(self.spec.tensors.len());
+        for (name, labels) in &self.spec.tensors {
+            let Some(t) = self.slots.get(name) else {
+                return refuse(format!("slot {name:?} not filled"));
+            };
+            labeled.push(LabeledTensor::with_labels(t.clone(), labels.clone())?);
+        }
+        let ops: Vec<&LabeledTensor<T>> = labeled.iter().collect();
+        match &self.spec.tout {
+            Some(output) => contract(&ops, Some(&output.iter().map(|l| l.as_str()).collect::<Vec<&str>>())),
+            None => contract(&ops, None),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,708 @@
+-- The paths through the plan's steps are the terms' words, each once.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.tn_mpo_plan.crate.proofs.Ways use
+    After, idle-final, idle-first, idle-other, on, passes-inside, passes-other, passes-outside,
+    skip, take_it, ways-append
+from Rattle.tn_mpo_plan.specs use acts, paths, ways, word
+from Rattle.tn_mpo_plan.specs.Routes use
+    AllApart, Apart, Each, IsBelow, all_steps_of, idle, passes, steps_of
+from Rattle.tn_mpo_plan.types use First, Identity, Op, Route, Second, Step
+from native.Bool use leb
+from std.Bool use cond, false, true
+from std.List use List, Perm, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+use std.List.Perm
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- One term's steps
+
+abbrev pub IsTwo : Route → Type 0
+IsTwo route = route.span.first < route.span.last
+
+abbrev pub IsOne : Route → Type 0
+IsOne route = route.span.first ≡ route.span.last
+
+abbrev starts : (final : ℕ) → Route → Step
+starts final route = record {
+  site = route.span.first;
+  left = 0;
+  right = final;
+  op = First route.index;
+}
+
+abbrev ends : (final : ℕ) → Route → Step
+ends final route = record {
+  site = route.span.last;
+  left = suc route.channel;
+  right = final;
+  op = Second route.index;
+}
+
+abbrev between : Route → List Step
+between route =
+    passes (suc route.channel) (route.span.last - suc route.span.first) (suc route.span.first)
+
+one_step :
+    (final : ℕ) (route : Route) → IsOne route → steps_of final route ≡ starts final route ∷ []
+one_step final route one = grind
+
+two_steps : (final : ℕ) (route : Route)
+    → IsTwo route
+    → steps_of final route
+      ≡ starts (suc route.channel) route ∷ (between route ++ [ ends final route ])
+two_steps final route two = grind
+
+-- From a state that is neither 0 nor the term's channel.
+elsewhere : (final : ℕ) (route : Route) (site state : ℕ) (after : After)
+    → (route.span.first ≤ route.span.last)
+    → state ≢ 0
+    → state ≢ suc route.channel
+    → ways (steps_of final route) site state after ≡ []
+elsewhere final route site state after ordered not_first not_own =
+    let cases : IsTwo route ⊎ IsOne route = omega in
+    elim cases [
+      | inl two ↦
+          ap (λ it. ways it site state after) (two_steps final route two)
+          ∙ skip (starts (suc route.channel) route) (between route ++ [ ends final route ]) site
+              state after (inr λ same. not_first (sym same))
+          ∙ ways-append (between route) [ ends final route ] site state after
+          ∙ ap (λ it. it ++ ways [ ends final route ] site state after)
+              (passes-other (suc route.channel) (route.span.last - suc route.span.first)
+                (suc route.span.first) site state after λ same. not_own (sym same))
+          ∙ skip (ends final route) [] site state after (inr λ same. not_own (sym same))
+      | inr one ↦
+          ap (λ it. ways it site state after) (one_step final route one)
+          ∙ skip (starts final route) [] site state after (inr λ same. not_first (sym same))
+    ]
+
+one-elsewhere : (final : ℕ) (route : Route) (site state : ℕ) (after : After)
+    → IsOne route
+    → state ≢ 0
+    → ways (steps_of final route) site state after ≡ []
+one-elsewhere final route site state after one not_first =
+    ap (λ it. ways it site state after) (one_step final route one)
+    ∙ skip (starts final route) [] site state after (inr λ same. not_first (sym same))
+
+-- From the term's channel: outside the term, between its sites, and at its last one.
+own-outside : (final : ℕ) (route : Route) (site : ℕ) (after : After)
+    → IsTwo route
+    → (site ≤ route.span.first) ⊎ (route.span.last < site)
+    → ways (steps_of final route) site (suc route.channel) after ≡ []
+own-outside final route site after two outside =
+    ap (λ it. ways it site (suc route.channel) after) (two_steps final route two)
+    ∙ skip (starts (suc route.channel) route) (between route ++ [ ends final route ]) site
+        (suc route.channel) after (inr λ same. absurd omega)
+    ∙ ways-append (between route) [ ends final route ] site (suc route.channel) after
+    ∙ ap (λ it. it ++ ways [ ends final route ] site (suc route.channel) after)
+        (passes-outside (suc route.channel) (route.span.last - suc route.span.first)
+          (suc route.span.first) site (suc route.channel) after omega)
+    ∙ skip (ends final route) [] site (suc route.channel) after (inl λ same. absurd omega)
+
+own-between : (final : ℕ) (route : Route) (site : ℕ) (after : After)
+    → IsTwo route
+    → route.span.first < site
+    → site < route.span.last
+    → ways (steps_of final route) site (suc route.channel) after
+      ≡ on Identity (after (suc route.channel))
+own-between final route site after two from to =
+    ap (λ it. ways it site (suc route.channel) after) (two_steps final route two)
+    ∙ skip (starts (suc route.channel) route) (between route ++ [ ends final route ]) site
+        (suc route.channel) after (inr λ same. absurd omega)
+    ∙ ways-append (between route) [ ends final route ] site (suc route.channel) after
+    ∙ ap (λ it. ways (between route) site (suc route.channel) after ++ it)
+        (skip (ends final route) [] site (suc route.channel) after (inl λ same. absurd omega))
+    ∙ append-nil _
+    ∙ passes-inside (suc route.channel) (route.span.last - suc route.span.first)
+        (suc route.span.first) site after omega omega
+
+own-end : (final : ℕ) (route : Route) (site : ℕ) (after : After)
+    → IsTwo route
+    → site ≡ route.span.last
+    → ways (steps_of final route) site (suc route.channel) after
+      ≡ on (Second route.index) (after final)
+own-end final route site after two here =
+    ap (λ it. ways it site (suc route.channel) after) (two_steps final route two)
+    ∙ skip (starts (suc route.channel) route) (between route ++ [ ends final route ]) site
+        (suc route.channel) after (inr λ same. absurd omega)
+    ∙ ways-append (between route) [ ends final route ] site (suc route.channel) after
+    ∙ ap (λ it. it ++ ways [ ends final route ] site (suc route.channel) after)
+        (passes-outside (suc route.channel) (route.span.last - suc route.span.first)
+          (suc route.span.first) site (suc route.channel) after omega)
+    ∙ take_it (ends final route) [] site (suc route.channel) after (sym here) refl refl
+
+-- From state 0.
+first-other : (final : ℕ) (route : Route) (site : ℕ) (after : After)
+    → (route.span.first ≤ route.span.last)
+    → site ≢ route.span.first
+    → ways (steps_of final route) site 0 after ≡ []
+first-other final route site after ordered other =
+    let cases : IsTwo route ⊎ IsOne route = omega in
+    elim cases [
+      | inl two ↦
+          ap (λ it. ways it site 0 after) (two_steps final route two)
+          ∙ skip (starts (suc route.channel) route) (between route ++ [ ends final route ]) site 0
+              after (inl λ same. other (sym same))
+          ∙ first-rest final route site after
+      | inr one ↦
+          ap (λ it. ways it site 0 after) (one_step final route one)
+          ∙ skip (starts final route) [] site 0 after (inl λ same. other (sym same))
+    ]
+  where
+    first-rest : (final : ℕ) (route : Route) (site : ℕ) (after : After)
+        → ways (between route ++ [ ends final route ]) site 0 after ≡ []
+    first-rest final route site after =
+        ways-append (between route) [ ends final route ] site 0 after
+        ∙ ap (λ it. it ++ ways [ ends final route ] site 0 after)
+            (passes-other (suc route.channel) (route.span.last - suc route.span.first)
+              (suc route.span.first) site 0 after λ same. absurd omega)
+        ∙ skip (ends final route) [] site 0 after (inr λ same. absurd omega)
+
+first-two : (final : ℕ) (route : Route) (site : ℕ) (after : After)
+    → IsTwo route
+    → site ≡ route.span.first
+    → ways (steps_of final route) site 0 after ≡ on (First route.index) (after (suc route.channel))
+first-two final route site after two here =
+    ap (λ it. ways it site 0 after) (two_steps final route two)
+    ∙ take_it (starts (suc route.channel) route) (between route ++ [ ends final route ]) site 0
+        after (sym here) refl
+        (ways-append (between route) [ ends final route ] site 0 after
+          ∙ ap (λ it. it ++ ways [ ends final route ] site 0 after)
+              (passes-other (suc route.channel) (route.span.last - suc route.span.first)
+                (suc route.span.first) site 0 after λ same. absurd omega)
+          ∙ skip (ends final route) [] site 0 after (inr λ same. absurd omega))
+
+first-one : (final : ℕ) (route : Route) (site : ℕ) (after : After)
+    → IsOne route
+    → site ≡ route.span.first
+    → ways (steps_of final route) site 0 after ≡ on (First route.index) (after final)
+first-one final route site after one here =
+    ap (λ it. ways it site 0 after) (one_step final route one)
+    ∙ take_it (starts final route) [] site 0 after (sym here) refl refl
+
+-- ---- Many terms
+
+pub all-append : (final : ℕ) (one other : List Route)
+    → all_steps_of final (one ++ other) ≡ all_steps_of final one ++ all_steps_of final other
+all-append _ [] _ = refl
+all-append final (route ∷ one) other =
+    ap (λ it. steps_of final route ++ it) (all-append final one other)
+    ∙ sym (append_assoc (steps_of final route) (all_steps_of final one) (all_steps_of final other))
+
+none-of : (final : ℕ) (routes : List Route) (site state : ℕ) (after : After)
+    → Each (λ route. ways (steps_of final route) site state after ≡ []) routes
+    → ways (all_steps_of final routes) site state after ≡ []
+none-of _ [] _ _ _ _ = refl
+none-of final (route ∷ rest) site state after none =
+    ways-append (steps_of final route) (all_steps_of final rest) site state after
+    ∙ ap (λ it. it ++ ways (all_steps_of final rest) site state after) none.0
+    ∙ none-of final rest site state after none.1
+
+pub each-map {ℓ} : {A : Type ℓ} {P Q : A → Type 0} (list : List A)
+    → ((x : A) → P x → Q x)
+    → Each P list
+    → Each Q list
+each-map [] _ _ = tt
+each-map (x ∷ rest) turn all = (turn x all.0, each-map rest turn all.1)
+
+pub each-append {ℓ} : {A : Type ℓ} {P : A → Type 0} (one other : List A)
+    → Each P one
+    → Each P other
+    → Each P (one ++ other)
+each-append [] _ _ all = all
+each-append (x ∷ one) other all more = (all.0, each-append one other all.1 more)
+
+pub each-left {ℓ} :
+    {A : Type ℓ} {P : A → Type 0} (one other : List A) → Each P (one ++ other) → Each P one
+each-left [] _ _ = tt
+each-left (x ∷ one) other all = (all.0, each-left one other all.1)
+
+pub each-right {ℓ} :
+    {A : Type ℓ} {P : A → Type 0} (one other : List A) → Each P (one ++ other) → Each P other
+each-right [] _ all = all
+each-right (x ∷ one) other all = each-right one other all.1
+
+ids : ℕ → List Op
+ids zero = []
+ids (suc count) = Identity ∷ ids count
+
+-- A term that is over acts as the identity.
+over : (count site : ℕ) (route : Route)
+    → route.span.first < site
+    → route.span.last < site
+    → word count site route.index route.span ≡ ids count
+unfolding ids
+over zero _ _ _ _ = refl
+over (suc count) site route first last =
+    let here : acts route.index route.span site ≡ Identity = grind in
+    ap (λ op. op ∷ word count (suc site) route.index route.span) here
+    ∙ ap (λ rest. Identity ∷ rest) (over count (suc site) route omega omega)
+
+pub middle {ℓ} : {A : Type ℓ} (one : List A) (x : A) (other : List A)
+    → Perm (one ++ (x ∷ other)) (x ∷ (one ++ other))
+middle [] x other = Perm.refl (x ∷ other)
+middle (y ∷ one) x other =
+    Perm.trans (Perm.cons y (middle one x other)) (Perm.swap x y (one ++ other))
+
+-- ---- The whole plan
+
+-- What is known of the terms: those on one site, and those on two, with their channels.
+pub record Planned (sites channels : ℕ) (ones twos : List Route) : Type 0 where
+  pub are_ones : Each IsOne ones
+  pub are_twos : Each IsTwo twos
+  pub ones_end : Each (λ route. route.span.last < sites) ones
+  pub twos_end : Each (λ route. route.span.last < sites) twos
+  pub below : Each (IsBelow channels) twos
+  pub apart : AllApart twos
+
+-- The terms' words from a site on, for those that start there or later.
+started : (count site : ℕ) → List Route → List (List Op)
+started _ _ [] = []
+started count site (route ∷ rest) =
+    cond (leb site route.span.first) [ word count site route.index route.span ] []
+    ++ started count site rest
+
+unfoldable pub words_of : (sites : ℕ) → List Route → List (List Op)
+words_of _ [] = []
+words_of sites (route ∷ rest) = word sites 0 route.index route.span ∷ words_of sites rest
+
+pub words_of-append : (sites : ℕ) (one other : List Route)
+    → words_of sites (one ++ other) ≡ words_of sites one ++ words_of sites other
+unfolding words_of
+words_of-append _ [] _ = refl
+words_of-append sites (route ∷ one) other =
+    ap (λ it. word sites 0 route.index route.span ∷ it) (words_of-append sites one other)
+
+none-started : (sites : ℕ) (routes : List Route)
+    → Each (λ route. route.span.first < sites) routes
+    → started 0 sites routes ≡ []
+unfolding started
+none-started _ [] _ = refl
+none-started sites (route ∷ rest) all =
+    let no : leb sites route.span.first ≡ false = let h = all.0 in grind in
+    ap (λ it. cond it [ word 0 sites route.index route.span ] [] ++ started 0 sites rest) no
+    ∙ none-started sites rest all.1
+
+started-later : (count site : ℕ) (route : Route) (rest : List Route)
+    → site ≤ route.span.first
+    → started count site (route ∷ rest)
+      ≡ word count site route.index route.span ∷ started count site rest
+unfolding started
+started-later count site route rest from =
+    let yes : leb site route.span.first ≡ true = grind in
+    ap (λ it. cond it [ word count site route.index route.span ] [] ++ started count site rest) yes
+
+started-before : (count site : ℕ) (route : Route) (rest : List Route)
+    → route.span.first < site
+    → started count site (route ∷ rest) ≡ started count site rest
+unfolding started
+started-before count site route rest from =
+    let no : leb site route.span.first ≡ false = grind in
+    ap (λ it. cond it [ word count site route.index route.span ] [] ++ started count site rest) no
+
+none-started-nil : (sites : ℕ) → started sites 0 [] ≡ []
+unfolding started
+none-started-nil _ = refl
+
+all-started : (sites : ℕ) (routes : List Route) → started sites 0 routes ≡ words_of sites routes
+unfolding words_of
+all-started sites [] = none-started-nil sites
+all-started sites (route ∷ rest) =
+    started-later sites 0 route rest omega
+    ∙ ap (λ it. word sites 0 route.index route.span ∷ it) (all-started sites rest)
+
+mod _ (sites channels : ℕ) (ones twos : List Route) (plan : Planned sites channels ones twos) where
+  abbrev steps : List Step
+  steps = idle (suc channels) sites 0 ++ all_steps_of (suc channels) (ones ++ twos)
+
+  abbrev go : (count site state : ℕ) → List (List Op)
+  go = paths steps (suc channels)
+
+  apart-steps : (site state : ℕ) (after : After)
+      → ways steps site state after
+        ≡ ways (idle (suc channels) sites 0) site state after
+          ++ (ways (all_steps_of (suc channels) ones) site state after
+              ++ ways (all_steps_of (suc channels) twos) site state after)
+  apart-steps site state after =
+      ways-append (idle (suc channels) sites 0) (all_steps_of (suc channels) (ones ++ twos)) site
+        state after
+      ∙ ap (λ it. ways (idle (suc channels) sites 0) site state after ++ it)
+          (ap (λ it. ways it site state after) (all-append (suc channels) ones twos)
+            ∙ ways-append (all_steps_of (suc channels) ones) (all_steps_of (suc channels) twos) site
+                state after)
+
+  ones-none : (site state : ℕ) (after : After)
+      → state ≢ 0
+      → ways (all_steps_of (suc channels) ones) site state after ≡ []
+  ones-none site state after not_first = none-of (suc channels) ones site state after (
+      each-map ones (λ route one. one-elsewhere (suc channels) route site state after one not_first)
+        plan.are_ones)
+
+  twos-none : (site : ℕ) (after : After)
+      → ways (all_steps_of (suc channels) twos) site (suc channels) after ≡ []
+  twos-none site after =
+      none-of (suc channels) twos site (suc channels) after
+        (each-both twos plan.are_twos plan.below)
+    where
+      each-both : (routes : List Route)
+          → Each IsTwo routes
+          → Each (IsBelow channels) routes
+          → Each
+              (λ route. ways (steps_of (suc channels) route) site (suc channels) after ≡ [])
+              routes
+      each-both [] _ _ = tt
+      each-both (route ∷ rest) two below =
+          let ordered : route.span.first ≤ route.span.last = let h = two.0 in omega in
+          let not_own : suc channels ≢ suc route.channel =
+            λ same. let h = below.0 in absurd omega in
+          (elsewhere (suc channels) route site (suc channels) after ordered (λ same. absurd omega)
+              not_own,
+            each-both rest two.1 below.1)
+
+  -- Once a term is over, nothing happens.
+  after-end :
+      (count site : ℕ) → site + count ≡ sites → go count site (suc channels) ≡ ids count ∷ []
+  unfolding ids
+  after-end zero site _ = grind
+  after-end (suc count) site total =
+      let after : After = go count (suc site) in
+      apart-steps site (suc channels) after
+      ∙ ap
+          (λ it.
+            ways (idle (suc channels) sites 0) site (suc channels) after
+            ++ (it ++ ways (all_steps_of (suc channels) twos) site (suc channels) after))
+          (ones-none site (suc channels) after λ same. absurd omega)
+      ∙ ap (λ it. ways (idle (suc channels) sites 0) site (suc channels) after ++ it)
+          (twos-none site after)
+      ∙ append-nil _
+      ∙ idle-final (suc channels) sites 0 site after omega omega omega
+      ∙ ap (on Identity) (after-end count (suc site) omega)
+
+  -- The other terms do nothing on a term's channel while it is on its way.
+  others-none : (route : Route) (routes : List Route) (site : ℕ) (after : After)
+      → route.span.first < site
+      → site ≤ route.span.last
+      → Each IsTwo routes
+      → Each (Apart route) routes
+      → Each
+          (λ other. ways (steps_of (suc channels) other) site (suc route.channel) after ≡ [])
+          routes
+  others-none _ [] _ _ _ _ _ _ = tt
+  others-none route (other ∷ rest) site after from to two apart =
+      (by_channel (same_or_not route.channel other.channel),
+        others-none route rest site after from to two.1 apart.1)
+    where
+      same_or_not : (a b : ℕ) → (a ≡ b) ⊎ (a ≢ b)
+      same_or_not a b =
+          let cases : (a < b) ⊎ (b ≤ a) = omega in
+          elim cases [
+            | inl less ↦ inr λ same. absurd omega
+            | inr more ↦
+                let again : (b < a) ⊎ (a ≤ b) = omega in
+                elim again [ inl greater ↦ inr λ same. absurd omega | inr most ↦ inl omega ]
+          ]
+
+      by_channel :
+          (route.channel ≡ other.channel) ⊎ (route.channel ≢ other.channel)
+          → ways (steps_of (suc channels) other) site (suc route.channel) after ≡ []
+      by_channel (inl same) =
+          let away : (site ≤ other.span.first) ⊎ (other.span.last < site) = elim (apart.0 same) [
+            | inl one ↦ inl omega
+            | inr one ↦ inr omega
+          ] in
+          ap (λ it. ways (steps_of (suc channels) other) site (suc it) after) same
+          ∙ own-outside (suc channels) other site after two.0 away
+      by_channel (inr differs) =
+          let ordered : other.span.first ≤ other.span.last = let h = two.0 in omega in
+          elsewhere (suc channels) other site (suc route.channel) after ordered
+            (λ same. absurd omega) λ same. differs omega
+
+  -- From a term's channel, there is one way: the rest of its word.
+  on-channel : (before : List Route) (route : Route) (behind : List Route)
+      → twos ≡ before ++ (route ∷ behind)
+      → IsTwo route
+      → IsBelow channels route
+      → route.span.last < sites
+      → ((site : ℕ) (after : After)
+          → route.span.first < site
+          → site ≤ route.span.last
+          → (ways (all_steps_of (suc channels) before) site (suc route.channel) after ≡ [])
+            × (ways (all_steps_of (suc channels) behind) site (suc route.channel) after ≡ []))
+      → (count site : ℕ) → site + count ≡ sites
+      → route.span.first < site
+      → site ≤ route.span.last
+      → go count site (suc route.channel) ≡ word count site route.index route.span ∷ []
+  on-channel _ _ _ _ _ _ ending _ zero site total from to = absurd omega
+  on-channel before route behind split two below ending quiet (suc count) site total from to =
+      let after : After = go count (suc site) in
+      let state : ℕ = suc route.channel in
+      let own : List (List Op) =
+        ways (steps_of (suc channels) route) site (suc route.channel) after in
+      let only_own : ways steps site (suc route.channel) after ≡ own =
+        apart-steps site (suc route.channel) after
+        ∙ ap
+            (λ it.
+              it
+              ++ (ways (all_steps_of (suc channels) ones) site (suc route.channel) after
+                  ++ ways (all_steps_of (suc channels) twos) site (suc route.channel) after))
+            (idle-other (suc channels) sites 0 site (suc route.channel) after (λ same. absurd omega)
+              λ same. absurd omega)
+        ∙ ap (λ it. it ++ ways (all_steps_of (suc channels) twos) site (suc route.channel) after)
+            (ones-none site (suc route.channel) after λ same. absurd omega)
+        ∙ ap (λ it. ways (all_steps_of (suc channels) it) site (suc route.channel) after) split
+        ∙ ap (λ it. ways it site (suc route.channel) after)
+            (all-append (suc channels) before (route ∷ behind))
+        ∙ ways-append (all_steps_of (suc channels) before)
+            (steps_of (suc channels) route ++ all_steps_of (suc channels) behind) site
+            (suc route.channel) after
+        ∙ ap
+            (λ it.
+              it
+              ++ ways (steps_of (suc channels) route ++ all_steps_of (suc channels) behind) site
+                  (suc route.channel) after)
+            (quiet site after from to).0
+        ∙ ways-append (steps_of (suc channels) route) (all_steps_of (suc channels) behind) site
+            (suc route.channel) after
+        ∙ ap (λ it. own ++ it) (quiet site after from to).1
+        ∙ append-nil own in
+      let cases : (site < route.span.last) ⊎ (site ≡ route.span.last) = omega in
+      elim cases [
+        | inl inside ↦
+            only_own
+            ∙ own-between (suc channels) route site after two from inside
+            ∙ ap (on Identity) (
+                on-channel before route behind split two below ending quiet count (suc site) omega
+                  omega omega)
+            ∙ ap (λ op. [ op ∷ word count (suc site) route.index route.span ])
+                (sym (acts-between route site from inside))
+        | inr here ↦
+            only_own
+            ∙ own-end (suc channels) route site after two here
+            ∙ ap (on (Second route.index)) (after-end count (suc site) omega)
+            ∙ ap (λ rest. [ Second route.index ∷ rest ])
+                (sym (over count (suc site) route omega omega))
+            ∙ ap (λ op. [ op ∷ word count (suc site) route.index route.span ])
+                (sym (acts-end route site from here))
+      ]
+    where
+      acts-between : (route : Route) (site : ℕ)
+          → route.span.first < site
+          → site < route.span.last
+          → acts route.index route.span site ≡ Identity
+      acts-between route site from to = grind
+
+      acts-end : (route : Route) (site : ℕ)
+          → route.span.first < site
+          → site ≡ route.span.last
+          → acts route.index route.span site ≡ Second route.index
+      acts-end route site from here = grind
+
+  -- What a term that starts at a site gives there.
+  abbrev Begins : Route → Type 0
+  Begins route =
+      (count site : ℕ)
+      → site + suc count ≡ sites
+      → site ≡ route.span.first
+      → ways (steps_of (suc channels) route) site 0 (go count (suc site))
+        ≡ word (suc count) site route.index route.span ∷ []
+
+  acts-first : (route : Route) (site : ℕ)
+      → site ≡ route.span.first
+      → acts route.index route.span site ≡ First route.index
+  acts-first route site here = grind
+
+  one-begins : (route : Route) → IsOne route → Begins route
+  one-begins route one count site total here =
+      first-one (suc channels) route site (go count (suc site)) one here
+      ∙ ap (on (First route.index)) (after-end count (suc site) omega)
+      ∙ ap (λ rest. [ First route.index ∷ rest ]) (sym (over count (suc site) route omega omega))
+      ∙ ap (λ op. [ op ∷ word count (suc site) route.index route.span ])
+          (sym (acts-first route site here))
+
+  apart-back : (route : Route) (before behind : List Route)
+      → AllApart (before ++ (route ∷ behind))
+      → Each (Apart route) before × Each (Apart route) behind
+  apart-back _ [] _ all = (tt, all.0)
+  apart-back route (one ∷ before) behind all =
+      let rest : Each (Apart route) before × Each (Apart route) behind =
+        apart-back route before behind all.1 in
+      let this : Apart one route = (each-right before (route ∷ behind) all.0).0 in
+      ((turned this, rest.0), rest.1)
+    where
+      turned : Apart one route → Apart route one
+      turned this same = elim (this (sym same)) [ inl it ↦ inr it | inr it ↦ inl it ]
+
+  two-begins : (before : List Route) (route : Route) (behind : List Route)
+      → twos ≡ before ++ (route ∷ behind)
+      → Begins route
+  two-begins before route behind split count site total here =
+      let two : Each IsTwo (before ++ (route ∷ behind)) = subst (Each IsTwo) split plan.are_twos in
+      let below : Each (IsBelow channels) (before ++ (route ∷ behind)) =
+        subst (Each (IsBelow channels)) split plan.below in
+      let ending : Each (λ it. it.span.last < sites) (before ++ (route ∷ behind)) =
+        subst (Each λ it. it.span.last < sites) split plan.twos_end in
+      let away : Each (Apart route) before × Each (Apart route) behind =
+        apart-back route before behind (subst AllApart split plan.apart) in
+      let is_two : IsTwo route = (each-right before (route ∷ behind) two).0 in
+      first-two (suc channels) route site (go count (suc site)) is_two here
+      ∙ ap (on (First route.index)) (
+          on-channel before route behind split is_two (each-right before (route ∷ behind) below).0
+            (each-right before (route ∷ behind) ending).0
+            (λ at after from to.
+              (none-of (suc channels) before at (suc route.channel) after (
+                  others-none route before at after from to (each-left before (route ∷ behind) two)
+                    away.0),
+                none-of (suc channels) behind at (suc route.channel) after (
+                  others-none route behind at after from to
+                    (each-right before (route ∷ behind) two).1 away.1)))
+            count (suc site) omega omega omega)
+      ∙ ap (λ op. [ op ∷ word count (suc site) route.index route.span ])
+          (sym (acts-first route site here))
+
+  twos-begin : (before behind : List Route) → twos ≡ before ++ behind → Each Begins behind
+  twos-begin _ [] _ = tt
+  twos-begin before (route ∷ behind) split = (two-begins before route behind split,
+      twos-begin (before ++ [ route ]) behind (split ∙ sym (append_assoc before [ route ] behind)))
+
+  -- The terms that start here join those that start later.
+  joined : (count site : ℕ) (routes : List Route)
+      → site + suc count ≡ sites
+      → Each Begins routes
+      → Each (λ route. route.span.first ≤ route.span.last) routes
+      → Perm
+          (on Identity (started count (suc site) routes)
+            ++ ways (all_steps_of (suc channels) routes) site 0 (go count (suc site)))
+          (started (suc count) site routes)
+  unfolding started
+  joined _ _ [] _ _ _ = Perm.nil
+  joined count site (route ∷ rest) total begin ordered =
+      let after : After = go count (suc site) in
+      let more : List (List Op) = ways (all_steps_of (suc channels) rest) site 0 after in
+      let later : List (List Op) = on Identity (started count (suc site) rest) in
+      let here : List (List Op) = ways (steps_of (suc channels) route) site 0 after in
+      let split : ways (all_steps_of (suc channels) (route ∷ rest)) site 0 after ≡ here ++ more =
+        ways-append (steps_of (suc channels) route) (all_steps_of (suc channels) rest) site 0
+          after in
+      let hypothesis : Perm (later ++ more) (started (suc count) site rest) =
+        joined count site rest total begin.1 ordered.1 in
+      let cases : (site ≡ route.span.first)
+          ⊎ ((site < route.span.first) ⊎ (route.span.first < site)) =
+        omega in
+      elim cases [
+        | inl now ↦
+            let left : on Identity (started count (suc site) (route ∷ rest))
+                  ++ ways (all_steps_of (suc channels) (route ∷ rest)) site 0 after
+                ≡ later ++ (word (suc count) site route.index route.span ∷ more) =
+              ap
+                (λ it.
+                  on Identity it ++ ways (all_steps_of (suc channels) (route ∷ rest)) site 0 after)
+                (started-before count (suc site) route rest omega)
+              ∙ ap (λ it. later ++ it)
+                  (split ∙ ap (λ it. it ++ more) (begin.0 count site total now)) in
+            subst (λ it. Perm it (started (suc count) site (route ∷ rest))) (sym left)
+              (subst (Perm (later ++ (word (suc count) site route.index route.span ∷ more)))
+                (sym (started-later (suc count) site route rest omega))
+                (Perm.trans (middle later _ more) (Perm.cons _ hypothesis)))
+        | inr other ↦ elim other [
+          | inl from ↦
+              let left : on Identity (started count (suc site) (route ∷ rest))
+                    ++ ways (all_steps_of (suc channels) (route ∷ rest)) site 0 after
+                  ≡ (Identity ∷ word count (suc site) route.index route.span) ∷ (later ++ more) =
+                ap
+                  (λ it.
+                    on Identity it
+                    ++ ways (all_steps_of (suc channels) (route ∷ rest)) site 0 after)
+                  (started-later count (suc site) route rest omega)
+                ∙ ap
+                    (λ it.
+                      (Identity ∷ word count (suc site) route.index route.span) ∷ (later ++ it))
+                    (split
+                      ∙ ap (λ it. it ++ more)
+                          (first-other (suc channels) route site after ordered.0
+                            λ same. absurd omega)) in
+              let op : acts route.index route.span site ≡ Identity =
+                acts-before route site from ordered.0 in
+              subst (λ it. Perm it (started (suc count) site (route ∷ rest))) (sym left)
+                (subst
+                  (Perm
+                    ((Identity ∷ word count (suc site) route.index route.span) ∷ (later ++ more)))
+                  (sym (started-later (suc count) site route rest omega))
+                  (subst
+                    (λ it.
+                      Perm
+                        ((Identity ∷ word count (suc site) route.index route.span)
+                          ∷ (later ++ more))
+                        ((it ∷ word count (suc site) route.index route.span)
+                          ∷ started (suc count) site rest))
+                    (sym op) (Perm.cons _ hypothesis)))
+          | inr past ↦
+              let left : on Identity (started count (suc site) (route ∷ rest))
+                    ++ ways (all_steps_of (suc channels) (route ∷ rest)) site 0 after
+                  ≡ later ++ more =
+                ap
+                  (λ it.
+                    on Identity it
+                    ++ ways (all_steps_of (suc channels) (route ∷ rest)) site 0 after)
+                  (started-before count (suc site) route rest omega)
+                ∙ ap (λ it. later ++ it)
+                    (split
+                      ∙ ap (λ it. it ++ more)
+                          (first-other (suc channels) route site after ordered.0
+                            λ same. absurd omega)) in
+              subst (λ it. Perm it (started (suc count) site (route ∷ rest))) (sym left)
+                (subst (Perm (later ++ more))
+                  (sym (started-before (suc count) site route rest past)) hypothesis)
+        ]
+      ]
+    where
+      acts-before : (route : Route) (site : ℕ)
+          → site < route.span.first
+          → route.span.first ≤ route.span.last
+          → acts route.index route.span site ≡ Identity
+      acts-before route site before ordered = grind
+
+  from-start : (count site : ℕ)
+      → site + count ≡ sites
+      → Perm (go count site 0) (started count site (ones ++ twos))
+  from-start zero site total =
+      let none : started 0 site (ones ++ twos) ≡ [] = none-started site (ones ++ twos) (
+        each-append ones twos (starts-inside ones ones-ordered plan.ones_end)
+          (starts-inside twos twos-ordered plan.twos_end)) in
+      let no_path : go 0 site 0 ≡ [] = grind in
+      subst (λ it. Perm it (started 0 site (ones ++ twos))) (sym no_path)
+        (subst (Perm []) (sym none) Perm.nil)
+    where
+      ones-ordered : Each (λ route. route.span.first ≤ route.span.last) ones
+      ones-ordered = each-map ones (λ route one. omega) plan.are_ones
+
+      twos-ordered : Each (λ route. route.span.first ≤ route.span.last) twos
+      twos-ordered = each-map twos (λ route two. omega) plan.are_twos
+
+      starts-inside : (routes : List Route)
+          → Each (λ route. route.span.first ≤ route.span.last) routes
+          → Each (λ route. route.span.last < sites) routes
+          → Each (λ route. route.span.first < site) routes
+      starts-inside [] _ _ = tt
+      starts-inside (route ∷ rest) ordered ending =
+          (let h = ordered.0 in let g = ending.0 in omega, starts-inside rest ordered.1 ending.1)
+  from-start (suc count) site total =
+      let after : After = go count (suc site) in
+      let left : ways steps site 0 after
+          ≡ on Identity (after 0)
+            ++ ways (all_steps_of (suc channels) (ones ++ twos)) site 0 after =
+        ways-append (idle (suc channels) sites 0) (all_steps_of (suc channels) (ones ++ twos)) site
+          0 after
+        ∙ ap (λ it. it ++ ways (all_steps_of (suc channels) (ones ++ twos)) site 0 after)
+            (idle-first (suc channels) sites 0 site after omega omega omega) in
+      subst (λ it. Perm it (started (suc count) site (ones ++ twos))) (sym left)
+        (Perm.trans
+          (Perm.append_right (ways (all_steps_of (suc channels) (ones ++ twos)) site 0 after)
+            (Perm.map (λ ops. Identity ∷ ops) (from-start count (suc site) omega)))
+          (joined count site (ones ++ twos) total
+            (each-append ones twos (each-map ones one-begins plan.are_ones)
+              (twos-begin [] twos refl))
+            (each-append ones twos (each-map ones (λ route one. omega) plan.are_ones)
+              (each-map twos (λ route two. omega) plan.are_twos))))
+
+  pub all_paths : Perm (paths steps (suc channels) sites 0 0) (words_of sites (ones ++ twos))
+  all_paths =
+      subst (Perm (go sites 0 0)) (all-started sites (ones ++ twos)) (from-start sites 0 omega)

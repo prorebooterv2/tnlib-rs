@@ -1,0 +1,233 @@
+//! Partition functions of classical models on the square lattice, by coarse-graining: Levin and Nave's TRG
+//! (arXiv:cond-mat/0611687), and HOTRG (Xie et al., arXiv:1201.1144). They follow tenax's `trg.py` and `hotrg.py`.
+//!
+//! A site has the legs (up, down, left, right). Each step halves the number of sites and divides the site by its largest
+//! element. The logarithms of those add up to ln Z, and at the end that of the last site's trace.
+
+use crate::tools::{cut, elements, number, real, refuse, scale_axis, size_sq, truncation};
+use tn_core::{Tensor, TnError, tensordot};
+use tn_linalg::{LinalgScalar, TruncationSpec, eigh};
+
+/// The site of the Ising model, whose bonds have the weights exp(βJ·σσ'). Each of its legs has one side of a bond, by the
+/// symmetric square root of the matrix of weights.
+pub fn ising_tensor(beta: f64, j: f64) -> Result<Tensor<f64>, TnError> {
+    let (same, other) = ((beta * j).exp(), (-beta * j).exp());
+    let found = eigh(&Tensor::from_vec(vec![same, other, other, same], &[2, 2])?)?;
+    let roots: Vec<f64> = found.values.iter_logical().map(|x| x.max(0.0).sqrt()).collect();
+    let root = tn_core::matmul(&scale_axis(&found.vectors, 1, &roots), &found.vectors.t())?;
+    let root = root.contiguous();
+    let q = elements(&root);
+    let mut data = Vec::with_capacity(16);
+    for i in 0..16 {
+        let (u, d, l, r) = (i >> 3 & 1, i >> 2 & 1, i >> 1 & 1, i & 1);
+        data.push((0..2).map(|s| q[2 * u + s] * q[2 * d + s] * q[2 * l + s] * q[2 * r + s]).sum());
+    }
+    Tensor::from_vec(data, &[2, 2, 2, 2])
+}
+
+/// Onsager's free energy per site of the Ising model, −(ln 2)/β − I/(2β).
+///
+/// I is the mean over t in (0, π) of ln((A + √(A² − s²))/2), with A = cosh²(2K) − sinh(2K)·cos t, s = sinh(2K) and K = βJ.
+/// The sum takes the middle of each interval, so it doesn't meet the singularity of the critical point.
+pub fn ising_free_energy_exact(beta: f64, j: f64) -> f64 {
+    let (c, s) = ((2.0 * beta * j).cosh(), (2.0 * beta * j).sinh());
+    let n = 200_000;
+    let step = std::f64::consts::PI / n as f64;
+    let mut sum = 0.0;
+    for i in 0..n {
+        let a = c * c - s * ((i as f64 + 0.5) * step).cos();
+        let root = (a * a - s * s).max(0.0).sqrt();
+        sum += ((a + root) / 2.0).ln() * step;
+    }
+    let mean = sum / std::f64::consts::PI;
+    -std::f64::consts::LN_2 / beta - mean / (2.0 * beta)
+}
+
+/// The tensor divided by the size of its largest element, and the logarithm of that.
+fn divide_by_largest<T: LinalgScalar>(t: &Tensor<T>) -> Result<(Tensor<T>, f64), TnError> {
+    let mut largest = 0.0f64;
+    for x in t.iter_logical() {
+        largest = largest.max(size_sq(x));
+    }
+    let largest = largest.sqrt();
+    if largest == 0.0 {
+        return refuse("cannot normalize an all-zero tensor");
+    }
+    Ok((t.scale(number(1.0 / largest)), largest.ln()))
+}
+
+/// The real part of the trace that joins up with down and left with right.
+fn self_trace<T: LinalgScalar>(t: &Tensor<T>) -> f64 {
+    let s = t.shape();
+    let mut sum = T::zero();
+    for u in 0..s[0].min(s[1]) {
+        for l in 0..s[2].min(s[3]) {
+            sum += t.get(&[u, u, l, l]).expect("in range");
+        }
+    }
+    real(sum)
+}
+
+#[derive(Debug, Clone)]
+pub struct TrgConfig {
+    /// The largest dimension of a bond.
+    pub max_bond_dim: usize,
+    /// Each step halves the number of sites.
+    pub num_steps: usize,
+    /// The largest relative error of each truncation, as in `TruncationSpec`. HOTRG doesn't use it.
+    pub svd_trunc_err: Option<f64>,
+}
+
+impl Default for TrgConfig {
+    fn default() -> Self {
+        TrgConfig { max_bond_dim: 16, num_steps: 30, svd_trunc_err: None }
+    }
+}
+
+/// ln Z per site, given what a step makes of a site.
+fn log_z<T: LinalgScalar>(
+    site: &Tensor<T>,
+    num_steps: usize,
+    step: impl Fn(usize, &Tensor<T>) -> Result<Tensor<T>, TnError>,
+) -> Result<f64, TnError> {
+    let (mut t, mut sum) = divide_by_largest(site)?;
+    let mut sites = 1.0;
+    for i in 0..num_steps {
+        let (next, log) = divide_by_largest(&step(i, &t)?)?;
+        t = next;
+        sites *= 2.0;
+        sum += log / sites;
+    }
+    let trace = self_trace(&t);
+    if trace > 0.0 {
+        sum += trace.ln() / sites;
+    }
+    Ok(sum)
+}
+
+pub struct Trg;
+
+impl Trg {
+    /// ln Z per site of the infinite lattice of copies of `t0`.
+    pub fn log_z_per_site<T: LinalgScalar>(t0: &Tensor<T>, cfg: &TrgConfig) -> Result<f64, TnError> {
+        if t0.ndim() != 4 {
+            return refuse("TRG needs a 4-leg site tensor (u, d, l, r)");
+        }
+        let spec = truncation(cfg.max_bond_dim, cfg.svd_trunc_err);
+        log_z(t0, cfg.num_steps, |_, t| Self::step(t, &spec))
+    }
+
+    /// −(ln Z)/β per site.
+    pub fn free_energy<T: LinalgScalar>(t0: &Tensor<T>, beta: f64, cfg: &TrgConfig) -> Result<f64, TnError> {
+        Ok(-Self::log_z_per_site(t0, cfg)? / beta)
+    }
+
+    /// Splits the sites of one sublattice into (u, l | d, r), and those of the other into (u, r | d, l). Four of the
+    /// halves around a square make a new site.
+    fn step<T: LinalgScalar>(t: &Tensor<T>, spec: &TruncationSpec) -> Result<Tensor<T>, TnError> {
+        let (a1, a2) = split(t, &[0, 2, 1, 3], spec)?; // (u, l, right), (left, d, r)
+        let (b1, b2) = split(t, &[0, 3, 1, 2], spec)?; // (u, r, down), (up, d, l)
+        let x = tensordot(&b1, &a1, &[1], &[1])?; // (b1.u, down, a1.u, right)
+        let y = tensordot(&a2, &b2, &[2], &[2])?; // (left, a2.d, up, b2.d)
+        tensordot(&x, &y, &[0, 2], &[1, 3])?.permute(&[3, 0, 2, 1])
+    }
+}
+
+/// Both halves of a site after its legs are permuted, each with the square roots of the singular values between them.
+fn split<T: LinalgScalar>(
+    t: &Tensor<T>,
+    axes: &[usize; 4],
+    spec: &TruncationSpec,
+) -> Result<(Tensor<T>, Tensor<T>), TnError> {
+    let parts = cut(&t.permute(axes)?, spec)?;
+    let roots: Vec<f64> = parts.values.iter().map(|x| x.max(0.0).sqrt()).collect();
+    Ok((scale_axis(&parts.left, 2, &roots), scale_axis(&parts.right, 0, &roots)))
+}
+
+/// Which legs of two neighbouring sites are joined to one.
+struct Pair<T> {
+    /// (leg of the first site, leg of the second, new leg), with orthonormal columns.
+    isometry: Tensor<T>,
+    /// The sum of the eigenvalues that were dropped.
+    dropped: f64,
+}
+
+/// The best `chi` states of two legs, given for each site the product of it and its conjugate over all legs but this one and
+/// the bond between the sites: (x, bond, x', bond').
+fn best_states<T: LinalgScalar>(first: &Tensor<T>, second: &Tensor<T>, chi: usize) -> Result<Pair<T>, TnError> {
+    let density = tensordot(first, second, &[1, 3], &[1, 3])?.permute(&[0, 2, 1, 3])?;
+    let (d1, d2) = (density.shape()[0], density.shape()[1]);
+    let n = d1 * d2;
+    let found = eigh(&density.reshape(&[n, n])?)?;
+    // The eigenvalues are ascending.
+    let chi = chi.min(n);
+    let mut data = Vec::with_capacity(n * chi);
+    let vectors = found.vectors.contiguous();
+    for row in elements(&vectors).chunks(n.max(1)) {
+        data.extend(row[n - chi..].iter().rev().copied());
+    }
+    let dropped = found.values.iter_logical().take(n - chi).map(|x| T::widen(x).max(0.0)).sum();
+    Ok(Pair { isometry: Tensor::from_vec(data, &[d1, d2, chi])?, dropped })
+}
+
+/// The isometry that drops less. It has to be conjugated on the first legs, `low`, which it was made for. If `high` drops
+/// less, that one is for the other end of the bond, and has to be conjugated there.
+fn better<T: LinalgScalar>(low: Pair<T>, high: Pair<T>) -> Tensor<T> {
+    if low.dropped <= high.dropped { low.isometry } else { high.isometry.conj() }
+}
+
+pub struct Hotrg;
+
+impl Hotrg {
+    /// Joins two sites side by side. Their legs up become one, and those down.
+    fn join_horizontally<T: LinalgScalar>(t: &Tensor<T>, chi: usize) -> Result<Tensor<T>, TnError> {
+        let bar = t.conj();
+        // Over all legs but the vertical one and the bond: (x, bond, x', bond').
+        let up = best_states(&tensordot(t, &bar, &[1, 2], &[1, 2])?, &tensordot(t, &bar, &[1, 3], &[1, 3])?, chi)?;
+        let down = best_states(&tensordot(t, &bar, &[0, 2], &[0, 2])?, &tensordot(t, &bar, &[0, 3], &[0, 3])?, chi)?;
+        let p = better(up, down);
+        let x = tensordot(&p.conj(), t, &[0], &[0])?; // (u2, up, d1, l, bond)
+        let x = tensordot(&x, t, &[0, 4], &[0, 2])?; // (up, d1, l, d2, r)
+        tensordot(&x, &p, &[1, 3], &[0, 1])?.permute(&[0, 3, 1, 2]) // from (up, l, r, down)
+    }
+
+    /// Joins two sites, one above the other. Their legs on the left become one, and those on the right.
+    fn join_vertically<T: LinalgScalar>(t: &Tensor<T>, chi: usize) -> Result<Tensor<T>, TnError> {
+        let bar = t.conj();
+        // (bond, x, bond', x') becomes (x, bond, x', bond').
+        let density = |axes: &[usize; 2]| tensordot(t, &bar, axes, axes)?.permute(&[1, 0, 3, 2]);
+        let left = best_states(&density(&[0, 3])?, &density(&[1, 3])?, chi)?;
+        let right = best_states(&density(&[0, 2])?, &density(&[1, 2])?, chi)?;
+        let p = better(left, right);
+        let x = tensordot(&p.conj(), t, &[0], &[2])?; // (l2, left, u, bond, r1)
+        let x = tensordot(&x, t, &[0, 3], &[2, 0])?; // (left, u, r1, d, r2)
+        tensordot(&x, &p, &[2, 4], &[0, 1])?.permute(&[1, 2, 0, 3]) // from (left, u, d, right)
+    }
+
+    /// ln Z per site of the infinite lattice of copies of `t0`. The steps join sites horizontally and vertically in turn.
+    pub fn log_z_per_site<T: LinalgScalar>(t0: &Tensor<T>, cfg: &TrgConfig) -> Result<f64, TnError> {
+        if t0.ndim() != 4 {
+            return refuse("HOTRG needs a 4-leg site tensor (u, d, l, r)");
+        }
+        log_z(t0, cfg.num_steps, |i, t| {
+            if i % 2 == 0 {
+                Self::join_horizontally(t, cfg.max_bond_dim)
+            } else {
+                Self::join_vertically(t, cfg.max_bond_dim)
+            }
+        })
+    }
+
+    /// −(ln Z)/β per site.
+    pub fn free_energy<T: LinalgScalar>(t0: &Tensor<T>, beta: f64, cfg: &TrgConfig) -> Result<f64, TnError> {
+        Ok(-Self::log_z_per_site(t0, cfg)? / beta)
+    }
+}
+
+/// The inverse temperature at which the Ising model with J = 1 is critical.
+pub fn ising_beta_critical() -> f64 {
+    (1.0 + 2.0f64.sqrt()).ln() / 2.0
+}
+
+#[cfg(test)]
+mod tests;

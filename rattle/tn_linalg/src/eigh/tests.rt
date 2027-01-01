@@ -1,0 +1,106 @@
+use super::*;
+use crate::testing::*;
+use num_complex::{Complex32, Complex64};
+use tn_core::random::RandomScalar;
+use tn_core::scalar::{RealScalar, Scalar};
+use tn_core::{Tensor, matmul};
+
+const SIZES: [usize; 11] = [1, 2, 3, 8, 16, 17, 31, 33, 97, 130, 257];
+
+fn check<T: LinalgScalar>(name: &str, a: &Tensor<T>) -> Vec<f64> {
+    let n = a.shape()[0];
+    let factors = decompose(n, a.contiguous_slice().unwrap()).unwrap();
+    let values: Vec<f64> = factors.values.iter().map(|x| x.to_f64()).collect();
+    assert!(values.len() == n && values.windows(2).all(|w| w[0] <= w[1]), "{name}: order");
+    let v = Tensor::from_vec(factors.vectors, &[n, n]).unwrap();
+    let vh = adjoint(&v);
+    let (rest, deviation) = (error(a, &product(&v, &values, &vh)), deviation(&vh));
+    let limit = bound::<T>(n, n);
+    assert!(
+        rest <= limit && deviation <= limit,
+        "{} {name}, {n}: error {rest:e}, V {deviation:e}, but the bound is {limit:e}",
+        T::NAME
+    );
+    values
+}
+
+/// The lower triangle and its mirror image.
+fn hermitian<T: LinalgScalar>(a: &Tensor<T>) -> Tensor<T> {
+    let n = a.shape()[0];
+    matrix(n, n, |i, j| {
+        let x = a.get(&[i.max(j), i.min(j)]).unwrap();
+        if i == j { T::from_real(x.real()) } else if i > j { x } else { x.conj() }
+    })
+}
+
+fn check_sizes<T: LinalgScalar + RandomScalar>() {
+    for n in SIZES {
+        for (name, a) in special::<T>(n, n) {
+            check(name, &hermitian(&a));
+        }
+        for (name, values) in known_values(n, T::Part::epsilon() > 1e-10) {
+            // Every third value is negative.
+            let mut values: Vec<f64> = (0..n).map(|i| if i % 3 == 1 { -values[i] } else { values[i] }).collect();
+            let v = crate::qr(&Tensor::<T>::rand_normal(&[n, n], 8)).unwrap().q;
+            let found = check(name, &hermitian(&product(&v, &values, &adjoint(&v))));
+            values.sort_by(|x, y| x.total_cmp(y));
+            let largest = values[n - 1].max(-values[0]);
+            for i in 0..n {
+                let gap = (found[i] - values[i]).abs();
+                assert!(gap <= bound::<T>(n, n) * largest * 2.0, "{} {name}, {n}: value {i}, {gap:e}", T::NAME);
+            }
+        }
+    }
+}
+
+#[test]
+fn single_matrices() {
+    check_sizes::<f32>();
+}
+
+#[test]
+fn double_matrices() {
+    check_sizes::<f64>();
+}
+
+#[test]
+fn single_complex_matrices() {
+    check_sizes::<Complex32>();
+}
+
+#[test]
+fn double_complex_matrices() {
+    check_sizes::<Complex64>();
+}
+
+#[test]
+fn only_the_lower_triangle_is_read() {
+    let a = hermitian(&Tensor::<Complex64>::rand_normal(&[40, 40], 2));
+    let mut b = a.clone();
+    for i in 0..40 {
+        for j in i + 1..40 {
+            b.set(&[i, j], Complex64::new(f64::NAN, 5.0)).unwrap();
+        }
+    }
+    let (first, second) = (
+        decompose(40, a.contiguous_slice().unwrap()).unwrap(),
+        decompose(40, b.contiguous_slice().unwrap()).unwrap(),
+    );
+    assert_eq!(first.values, second.values);
+    assert_eq!(first.vectors, second.vectors);
+}
+
+/// Eigenvectors, and not only a decomposition that multiplies back.
+#[test]
+fn vectors_solve_the_eigenvalue_problem() {
+    let a = hermitian(&Tensor::<Complex64>::rand_normal(&[60, 60], 4));
+    let Factors { values, vectors } = decompose(60, a.contiguous_slice().unwrap()).unwrap();
+    let v = Tensor::from_vec(vectors, &[60, 60]).unwrap();
+    let left = matmul(&a, &v).unwrap();
+    for i in 0..60 {
+        for j in 0..60 {
+            let gap = left.get(&[i, j]).unwrap() - v.get(&[i, j]).unwrap() * Complex64::new(values[j], 0.0);
+            assert!(gap.norm() < 1e-12);
+        }
+    }
+}

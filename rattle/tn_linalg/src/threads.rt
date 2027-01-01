@@ -1,0 +1,169 @@
+//! How many threads the decompositions may use.
+//!
+//! They only share out work whose result doesn't depend on who does it, so the number of threads changes no bit of a
+//! result.
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard};
+use std::thread;
+
+/// The most threads that are used unless `set_threads` asks for more.
+const DEFAULT_MOST: usize = 8;
+
+/// With as many columns right of a block, a reduction cuts each pass over them into `PARTS`, also on one thread.
+pub(crate) const LARGE: usize = 256;
+pub(crate) const PARTS: usize = 8;
+/// Numbers in a pass that are worth a thread.
+pub(crate) const LEAST_PASS: usize = 1 << 15;
+
+/// Zero until the number is set or first needed.
+static THREADS: AtomicUsize = AtomicUsize::new(0);
+
+/// Sets the most threads that a decomposition uses, for the whole program. Small problems use one in any case. Zero stands
+/// for the default, which is one for each processor that the program may run on, but at most 8.
+pub fn set_threads(count: usize) {
+    let count = if count == 0 { default_threads() } else { count };
+    THREADS.store(count, Ordering::Relaxed);
+}
+
+/// The most threads that a decomposition uses.
+pub fn threads() -> usize {
+    match THREADS.load(Ordering::Relaxed) {
+        0 => {
+            let count = default_threads();
+            THREADS.store(count, Ordering::Relaxed);
+            count
+        }
+        count => count,
+    }
+}
+
+fn default_threads() -> usize {
+    match std::thread::available_parallelism() {
+        Ok(count) => count.get().min(DEFAULT_MOST),
+        Err(_) => 1,
+    }
+}
+
+/// How many threads to use for `work`, if each should get at least `least`.
+pub(crate) fn threads_for(most: usize, work: usize, least: usize) -> usize {
+    most.min(work / least).max(1)
+}
+
+/// Threads that wait for the next round of the same few jobs, for work that is too short to start threads for.
+pub(crate) struct Team<'a, J, F> {
+    threads: usize,
+    jobs: &'a [Mutex<J>],
+    work: &'a F,
+    /// The number of rounds that have started. The last one has no work.
+    round: AtomicUsize,
+    is_over: AtomicBool,
+    /// The threads that are still busy with this round.
+    busy: AtomicUsize,
+}
+
+impl<'a, J: Send, F: Fn(&mut J) + Sync> Team<'a, J, F> {
+    /// Runs `body`, in which each call of `run` does `work` once for each job.
+    ///
+    /// This thread is one of the `threads`. Each of them always gets the same jobs.
+    pub(crate) fn lead(threads: usize, jobs: &'a [Mutex<J>], work: &'a F, body: impl FnOnce(&Self)) {
+        let threads = threads.min(jobs.len()).max(1);
+        let team = Team {
+            threads,
+            jobs,
+            work,
+            round: AtomicUsize::new(0),
+            is_over: AtomicBool::new(false),
+            busy: AtomicUsize::new(0),
+        };
+        if threads == 1 {
+            body(&team);
+            return;
+        }
+        thread::scope(|scope| {
+            let team = &team;
+            for i in 1..threads {
+                scope.spawn(move || team.follow(i));
+            }
+            body(team);
+            team.is_over.store(true, Ordering::Release);
+            team.round.fetch_add(1, Ordering::Release);
+        });
+    }
+
+    /// Does the work of all jobs, and returns once it is done.
+    pub(crate) fn run(&self) {
+        if self.threads > 1 {
+            self.busy.store(self.threads - 1, Ordering::Release);
+            self.round.fetch_add(1, Ordering::Release);
+        }
+        self.do_jobs(0);
+        wait_until(|| self.busy.load(Ordering::Acquire) == 0);
+    }
+
+    fn follow(&self, i: usize) {
+        let mut seen = 0;
+        loop {
+            wait_until(|| self.round.load(Ordering::Acquire) != seen);
+            seen += 1;
+            if self.is_over.load(Ordering::Acquire) {
+                return;
+            }
+            self.do_jobs(i);
+            self.busy.fetch_sub(1, Ordering::Release);
+        }
+    }
+
+    fn do_jobs(&self, i: usize) {
+        let count = self.jobs.len();
+        for job in &self.jobs[i * count / self.threads..(i + 1) * count / self.threads] {
+            (self.work)(&mut lock(job));
+        }
+    }
+}
+
+/// The lock is never held by two threads, since the leader reads the jobs only between rounds.
+pub(crate) fn lock<J>(job: &Mutex<J>) -> MutexGuard<'_, J> {
+    job.lock().unwrap()
+}
+
+/// Rounds take microseconds, so this spins for a while before it lets other threads run.
+fn wait_until(is_done: impl Fn() -> bool) {
+    let mut spins = 0;
+    while !is_done() {
+        if spins < 20_000 {
+            spins += 1;
+            std::hint::spin_loop();
+        } else {
+            std::thread::yield_now();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_team_does_each_job_once_a_round() {
+        for threads in [1, 2, 3, 8, 20] {
+            let jobs: Vec<Mutex<(u64, u64)>> = (0..7).map(|i| Mutex::new((i, 0))).collect();
+            let work = |job: &mut (u64, u64)| job.1 += job.0 + 1;
+            Team::lead(threads, &jobs, &work, |team| {
+                for round in 1..=100 {
+                    team.run();
+                    for i in 0..7 {
+                        assert_eq!(lock(&jobs[i]).1, (i as u64 + 1) * round);
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn small_work_gets_one_thread() {
+        assert_eq!(threads_for(8, 100, 1000), 1);
+        assert_eq!(threads_for(8, 3000, 1000), 3);
+        assert_eq!(threads_for(8, 100_000, 1000), 8);
+    }
+}

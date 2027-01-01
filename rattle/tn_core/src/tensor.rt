@@ -1,0 +1,478 @@
+//! Dense strided tensors, whose clones share a buffer until one is written to.
+
+use crate::error::TnError;
+use crate::random::{RandomScalar, Rng};
+use crate::scalar::Scalar;
+use crate::storage::Buffer;
+use std::ops::{Add, Mul, Neg, Sub};
+use std::sync::Arc;
+
+/// A view of a shared buffer. A write copies the buffer first if another handle shares it, so handles never see
+/// each other's writes. Strides count elements, and the canonical ones are row by row.
+///
+/// Each index inside `shape` leads to an element inside the buffer.
+///
+/// The type has no bound on `T`, since it would then hold one route to `Scalar`, and code with two bounds that both
+/// imply `Scalar` couldn't use it.
+#[derive(Debug, Clone)]
+pub struct Tensor<T> {
+    buf: Arc<Buffer<T>>,
+    offset: usize,
+    shape: Vec<usize>,
+    strides: Vec<isize>,
+}
+
+/// The product of a shape. It stops at `usize::MAX`, which is no buffer's length, instead of wrapping around.
+pub(crate) fn count(shape: &[usize]) -> usize {
+    let mut n = 1usize;
+    for &d in shape {
+        if d == 0 {
+            return 0;
+        }
+        n = n.saturating_mul(d);
+    }
+    n
+}
+
+/// The length of a new buffer for this shape, or an error if it would have more bytes than a buffer can have.
+pub(crate) fn new_length<T>(shape: &[usize]) -> Result<usize, TnError> {
+    let n = count(shape);
+    if n.saturating_mul(std::mem::size_of::<T>()) > isize::MAX as usize {
+        return Err(TnError::Backend(format!("a tensor of shape {shape:?} is too large")));
+    }
+    Ok(n)
+}
+
+/// The same for functions that return no error.
+fn new_length_or_panic<T>(shape: &[usize]) -> usize {
+    match new_length::<T>(shape) {
+        Ok(n) => n,
+        Err(e) => panic!("{e}"),
+    }
+}
+
+fn contiguous_strides(shape: &[usize]) -> Vec<isize> {
+    let mut strides = vec![0; shape.len()];
+    let mut acc = 1isize;
+    for i in (0..shape.len()).rev() {
+        strides[i] = acc;
+        // This wraps around only if the tensor is empty.
+        acc = acc.wrapping_mul(shape[i] as isize);
+    }
+    strides
+}
+
+impl<T: Scalar> Tensor<T> {
+    /// `data` has to have as many elements as the shape.
+    fn from_buffer(data: Vec<T>, shape: &[usize]) -> Self {
+        assert_eq!(data.len(), count(shape));
+        Tensor {
+            buf: Arc::new(Buffer::Cpu(data)),
+            offset: 0,
+            shape: shape.to_vec(),
+            strides: contiguous_strides(shape),
+        }
+    }
+
+    /// It panics if the shape has more elements than a buffer can have, and so do `ones`, `full` and the random tensors.
+    pub fn zeros(shape: &[usize]) -> Self {
+        Self::full(shape, T::zero())
+    }
+
+    pub fn ones(shape: &[usize]) -> Self {
+        Self::full(shape, T::one())
+    }
+
+    pub fn full(shape: &[usize], v: T) -> Self {
+        Self::from_buffer(vec![v; new_length_or_panic::<T>(shape)], shape)
+    }
+
+    pub fn from_vec(data: Vec<T>, shape: &[usize]) -> Result<Self, TnError> {
+        let expected = count(shape);
+        if data.len() != expected {
+            return Err(TnError::LengthMismatch { expected, got: data.len() });
+        }
+        Ok(Self::from_buffer(data, shape))
+    }
+
+    /// A tensor of rank 0, with a single value.
+    pub fn scalar(v: T) -> Self {
+        Self::from_buffer(vec![v], &[])
+    }
+
+    pub fn shape(&self) -> &[usize] {
+        &self.shape
+    }
+
+    pub fn strides(&self) -> &[isize] {
+        &self.strides
+    }
+
+    pub fn ndim(&self) -> usize {
+        self.shape.len()
+    }
+
+    /// The number of logical elements, which is 1 at rank 0.
+    pub fn len(&self) -> usize {
+        count(&self.shape)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn flat_index(&self, idx: &[usize]) -> Option<usize> {
+        if idx.len() != self.shape.len() {
+            return None;
+        }
+        for i in 0..idx.len() {
+            if idx[i] >= self.shape[i] {
+                return None;
+            }
+        }
+        // With another index out of range, a product here could overflow.
+        let mut flat = self.offset;
+        for i in 0..idx.len() {
+            flat += idx[i] * self.strides[i] as usize;
+        }
+        Some(flat)
+    }
+
+    pub fn get(&self, idx: &[usize]) -> Option<T> {
+        let flat = self.flat_index(idx)?;
+        Some(self.buf.as_slice()[flat])
+    }
+
+    /// The whole buffer, if the view is canonical and covers it, as any result of `contiguous()` does.
+    pub fn contiguous_slice(&self) -> Option<&[T]> {
+        if self.is_whole() { Some(self.buf.as_slice()) } else { None }
+    }
+
+    fn is_whole(&self) -> bool {
+        self.is_contiguous() && self.offset == 0 && self.buf.len() == self.len()
+    }
+
+    /// The address of the shared buffer, only for tests of sharing.
+    pub fn buf_ptr(&self) -> *const T {
+        self.buf.as_slice().as_ptr()
+    }
+
+    pub fn set(&mut self, idx: &[usize], v: T) -> Result<(), TnError> {
+        let Some(flat) = self.flat_index(idx) else {
+            return Err(TnError::InvalidAxes { axes: idx.to_vec(), ndim: self.ndim() });
+        };
+        Arc::make_mut(&mut self.buf).as_mut_slice()[flat] = v;
+        Ok(())
+    }
+
+    /// Overwrites every logical element of this view.
+    pub fn fill(&mut self, v: T) {
+        let places: Vec<usize> = self.places().collect();
+        let slice = Arc::make_mut(&mut self.buf).as_mut_slice();
+        for at in places {
+            slice[at] = v;
+        }
+    }
+
+    /// Reorders the axes, and shares the buffer. `axes` has to be a permutation of `0..ndim`.
+    pub fn permute(&self, axes: &[usize]) -> Result<Self, TnError> {
+        let ndim = self.ndim();
+        if axes.len() != ndim || !are_distinct_axes(axes, ndim) {
+            return Err(TnError::InvalidAxes { axes: axes.to_vec(), ndim });
+        }
+        Ok(Tensor {
+            buf: self.buf.clone(),
+            offset: self.offset,
+            shape: axes.iter().map(|&a| self.shape[a]).collect(),
+            strides: axes.iter().map(|&a| self.strides[a]).collect(),
+        })
+    }
+
+    /// Reverses the axes, which transposes a matrix.
+    pub fn t(&self) -> Self {
+        let axes: Vec<usize> = (0..self.ndim()).rev().collect();
+        self.permute(&axes).expect("reversed axes are always valid")
+    }
+
+    /// Whether the strides are the canonical ones.
+    pub fn is_contiguous(&self) -> bool {
+        self.strides == contiguous_strides(&self.shape)
+    }
+
+    /// The same elements in a buffer of their own, row by row. A tensor that has one already is only cloned.
+    pub fn contiguous(&self) -> Self {
+        if self.is_whole() {
+            return self.clone();
+        }
+        Self::from_buffer(self.gather(), &self.shape)
+    }
+
+    /// Changes the shape, and keeps the logical order. It shares a contiguous tensor's buffer.
+    pub fn reshape(&self, shape: &[usize]) -> Result<Self, TnError> {
+        if count(shape) != self.len() {
+            return Err(TnError::ShapeMismatch { expected: shape.to_vec(), got: self.shape.clone() });
+        }
+        let base = if self.is_contiguous() { self.clone() } else { self.contiguous() };
+        Ok(Tensor {
+            buf: base.buf.clone(),
+            offset: base.offset,
+            shape: shape.to_vec(),
+            strides: contiguous_strides(shape),
+        })
+    }
+
+    /// The elements in logical order, with the last axis fastest.
+    pub fn iter_logical(&self) -> Logical<'_, T> {
+        Logical { places: self.places(), elements: self.buf.as_slice() }
+    }
+
+    /// Applies `f` to each element, in logical order.
+    pub fn map(&self, f: impl Fn(T) -> T) -> Self {
+        let mut data = Vec::with_capacity(self.len());
+        for x in self.iter_logical() {
+            data.push(f(x));
+        }
+        Self::from_buffer(data, &self.shape)
+    }
+
+    /// Combines two tensors of the same shape, element by element.
+    pub fn zip_map(&self, rhs: &Self, f: impl Fn(T, T) -> T) -> Result<Self, TnError> {
+        if self.shape != rhs.shape {
+            return Err(TnError::ShapeMismatch { expected: self.shape.clone(), got: rhs.shape.clone() });
+        }
+        let mut data = Vec::with_capacity(self.len());
+        for (a, b) in self.iter_logical().zip(rhs.iter_logical()) {
+            data.push(f(a, b));
+        }
+        Ok(Self::from_buffer(data, &self.shape))
+    }
+
+    pub fn conj(&self) -> Self {
+        self.map(|x| x.conj())
+    }
+
+    pub fn scale(&self, s: T) -> Self {
+        self.map(|x| x * s)
+    }
+
+    pub fn sum(&self) -> T {
+        self.iter_logical().sum()
+    }
+
+    /// The Frobenius norm.
+    pub fn norm(&self) -> T::Real {
+        let mut total = <T::Real as Scalar>::zero();
+        for x in self.iter_logical() {
+            total += x.abs_sq();
+        }
+        Scalar::sqrt(total)
+    }
+
+    /// Where the logical elements are in the buffer, in order.
+    fn places(&self) -> Places {
+        Places {
+            left: self.len(),
+            at: self.offset,
+            index: vec![0; self.ndim()],
+            shape: self.shape.clone(),
+            strides: self.strides.iter().map(|&s| s as usize).collect(),
+        }
+    }
+
+    /// The elements in logical order.
+    ///
+    /// It copies planes of two axes: the last one, and the one that is closest together in the buffer.
+    fn gather(&self) -> Vec<T> {
+        let mut out = vec![T::zero(); self.len()];
+        if out.is_empty() {
+            return out;
+        }
+        let from = self.buf.as_slice();
+        let Some(last) = self.ndim().checked_sub(1) else {
+            out[0] = from[self.offset];
+            return out;
+        };
+        let mut near = None;
+        for i in 0..last {
+            if self.shape[i] > 1 && near.is_none_or(|j: usize| self.strides[i] < self.strides[j]) {
+                near = Some(i);
+            }
+        }
+        let to_strides = contiguous_strides(&self.shape);
+        let (rows, from_row, to_row) = match near {
+            Some(i) => (self.shape[i], self.strides[i] as usize, to_strides[i] as usize),
+            None => (1, 0, 0),
+        };
+        let (columns, from_column) = (self.shape[last], self.strides[last] as usize);
+
+        // The planes' starts are the elements of two tensors that lack those axes.
+        let mut shape = self.shape.clone();
+        shape[last] = 1;
+        if let Some(i) = near {
+            shape[i] = 1;
+        }
+        let walk = |strides: &[isize], at: usize| Places {
+            left: count(&shape),
+            at,
+            index: vec![0; shape.len()],
+            shape: shape.clone(),
+            strides: strides.iter().map(|&s| s as usize).collect(),
+        };
+        for (source, target) in walk(&self.strides, self.offset).zip(walk(&to_strides, 0)) {
+            let target = &mut out[target..];
+            copy_plane(rows, columns, &from[source..], from_row, from_column, target, to_row);
+        }
+        out
+    }
+}
+
+/// Copies a matrix whose rows are contiguous in `to`, in blocks, since `from` may have it transposed.
+#[inline(never)]
+fn copy_plane<T: Copy>(
+    rows: usize,
+    columns: usize,
+    from: &[T],
+    from_row: usize,
+    from_column: usize,
+    to: &mut [T],
+    to_row: usize,
+) {
+    const BLOCK: usize = 8;
+    if from_column == 1 {
+        for r in 0..rows {
+            let row = &from[r * from_row..r * from_row + columns];
+            to[r * to_row..r * to_row + columns].copy_from_slice(row);
+        }
+        return;
+    }
+    let mut r0 = 0;
+    while r0 < rows {
+        let r1 = (r0 + BLOCK).min(rows);
+        let mut c0 = 0;
+        while c0 < columns {
+            let c1 = (c0 + BLOCK).min(columns);
+            for r in r0..r1 {
+                for c in c0..c1 {
+                    to[r * to_row + c] = from[r * from_row + c * from_column];
+                }
+            }
+            c0 = c1;
+        }
+        r0 = r1;
+    }
+}
+
+/// Whether each axis is below `ndim`, and none is repeated.
+pub(crate) fn are_distinct_axes(axes: &[usize], ndim: usize) -> bool {
+    let mut seen = vec![false; ndim];
+    for &a in axes {
+        if a >= ndim || seen[a] {
+            return false;
+        }
+        seen[a] = true;
+    }
+    true
+}
+
+/// Counts through the indices of a shape, and gives where each leads.
+#[derive(Debug, Clone)]
+struct Places {
+    left: usize,
+    at: usize,
+    index: Vec<usize>,
+    shape: Vec<usize>,
+    strides: Vec<usize>,
+}
+
+impl Iterator for Places {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<usize> {
+        if self.left == 0 {
+            return None;
+        }
+        self.left -= 1;
+        let found = self.at;
+        if self.left > 0 {
+            let mut axis = self.index.len() - 1;
+            while self.index[axis] + 1 == self.shape[axis] {
+                self.at -= self.index[axis] * self.strides[axis];
+                self.index[axis] = 0;
+                axis -= 1;
+            }
+            self.index[axis] += 1;
+            self.at += self.strides[axis];
+        }
+        Some(found)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.left, Some(self.left))
+    }
+}
+
+/// The elements of a tensor, in logical order.
+#[derive(Debug, Clone)]
+pub struct Logical<'a, T> {
+    places: Places,
+    elements: &'a [T],
+}
+
+impl<'a, T: Copy> Iterator for Logical<'a, T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        let at = self.places.next()?;
+        Some(self.elements[at])
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.places.size_hint()
+    }
+}
+
+impl<T: RandomScalar> Tensor<T> {
+    /// Uniform in [0, 1) in each part, and the same for the same seed.
+    pub fn rand_uniform(shape: &[usize], seed: u64) -> Self {
+        Self::rand_with(shape, seed, |rng| T::sample_uniform(rng))
+    }
+
+    /// Standard normal, and the same for the same seed.
+    pub fn rand_normal(shape: &[usize], seed: u64) -> Self {
+        Self::rand_with(shape, seed, |rng| T::sample_normal(rng))
+    }
+
+    fn rand_with(shape: &[usize], seed: u64, sample: impl Fn(&mut Rng) -> T) -> Self {
+        let mut rng = Rng::seed_from_u64(seed);
+        let mut data = Vec::new();
+        for _ in 0..new_length_or_panic::<T>(shape) {
+            data.push(sample(&mut rng));
+        }
+        Self::from_buffer(data, shape)
+    }
+}
+
+macro_rules! impl_binop {
+    ($trait:ident, $method:ident, $op:tt) => {
+        /// `zip_map` as an operator. It panics if the shapes differ.
+        impl<'a, T: Scalar> $trait<&'a Tensor<T>> for &'a Tensor<T> {
+            type Output = Tensor<T>;
+            fn $method(self, rhs: &'a Tensor<T>) -> Tensor<T> {
+                self.zip_map(rhs, |a, b| a $op b).expect("shape mismatch")
+            }
+        }
+    };
+}
+impl_binop!(Add, add, +);
+impl_binop!(Sub, sub, -);
+impl_binop!(Mul, mul, *);
+
+impl<'a, T: Scalar> Neg for &'a Tensor<T> {
+    type Output = Tensor<T>;
+    fn neg(self) -> Tensor<T> {
+        self.map(|x| -x)
+    }
+}
+
+#[cfg(test)]
+mod tests;

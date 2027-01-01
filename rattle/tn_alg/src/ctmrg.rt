@@ -1,0 +1,562 @@
+//! The environment of a site in an infinite square lattice of copies of it, by corner transfer matrices (CTMRG), and what
+//! follows from it for an iPEPS. It follows tenax's `ipeps_rdm.py`.
+//!
+//! The site `a` has the legs (up, down, left, right), all of the same dimension. For an iPEPS, it is the product of the
+//! tensor and its conjugate, summed over the physical leg. The environment has four corners and four edges:
+//!
+//! ```text
+//! C1 T1 C2      C1 (down, right)    T1 (left, a, right)    C2 (left, down)
+//! T4 a  T2      T4 (up, a, down)                           T2 (up, a, down)
+//! C4 T3 C3      C4 (up, right)      T3 (left, a, right)    C3 (up, left)
+//! ```
+//!
+//! A step takes one row or column into each side in turn. That multiplies the dimension of the bonds along the side, so two
+//! projectors truncate them again. With `ProjectorMethod::Svd` they come from the network of 2 by 2 sites with its
+//! environment (Corboz, Rice, Troyer, arXiv:1402.2859):
+//!
+//! 1. The bond cuts the network into two halves. Each is a matrix from this bond to the one on the opposite side.
+//! 2. Each half is U S Vᴴ, and F = U √S spans the same space with a better condition (Fishman et al., arXiv:1711.05881,
+//!    appendix A).
+//! 3. The singular value decomposition of Fxᵀ Fy, with its χ largest values, gives the projectors.
+//!
+//! That product is as large as the bond before the truncation, so the bonds can grow. The one of the corners alone, for
+//! `ProjectorMethod::SvdCorners`, is only as large as after it.
+
+use crate::tools::{adjoint, elements, first_columns, first_rows, normalized, number, only, real, refuse};
+use crate::tools::{scale_axis, size_sq, truncation};
+use tn_core::{Tensor, TnError, matmul, tensordot};
+use tn_linalg::scalar::LinalgReal;
+use tn_linalg::{LinalgScalar, eigh, svd, svd_truncated};
+
+/// Divides by the element of largest size, so that the largest becomes 1.
+fn divide_by_largest<T: LinalgScalar>(t: &Tensor<T>) -> Result<Tensor<T>, TnError> {
+    let mut largest = T::zero();
+    let mut size = 0.0f64;
+    for x in t.iter_logical() {
+        if size_sq(x) > size {
+            size = size_sq(x);
+            largest = x;
+        }
+    }
+    if size == 0.0 {
+        return refuse("CTM tensor collapsed to zero");
+    }
+    Ok(t.scale(T::one() / largest))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectorMethod {
+    /// From the two halves of the network of 2 by 2 sites around the bond, as in tenax's default recipe. The bonds grow up to
+    /// `CtmConfig::chi`.
+    Svd,
+    /// The same from the two corners alone, which is the cheapest. The bonds never get larger than those of the corners, so
+    /// they keep the dimension of the site's legs, however large χ is. That is D² for an iPEPS. Sites without the lattice's
+    /// symmetry often don't converge. This is what `Svd` was up to version 0.2.0 of the Rust crate.
+    SvdCorners,
+    /// The best states for the sum of both corners' squares. The bonds grow up to χ. It is exact for symmetric classical
+    /// models. For an iPEPS, a run often stops without having converged, with a less exact environment than that of `Svd`.
+    Eigh,
+}
+
+#[derive(Debug, Clone)]
+pub struct CtmConfig {
+    /// The largest dimension of the environment's bonds. They start with that of the site's legs. With `Svd`, they stay
+    /// smaller than this if the singular values fall to `sv_floor` first, and with `SvdCorners`, they never grow.
+    pub chi: usize,
+    pub max_iter: usize,
+    pub min_iter: usize,
+    /// The run stops once every singular value of a corner changes by less than this, relative to the corner's largest, and
+    /// no bond grows any more.
+    pub conv_tol: f64,
+    /// `Svd` and `SvdCorners` drop singular values up to this, relative to the largest. `Svd` takes at least ten times the
+    /// distance from 1 to the next number, which is more than the default in single precision.
+    pub sv_floor: f64,
+    /// Singular values of the corners below this, relative to the largest, don't count for `conv_tol`. Those that are
+    /// almost equal can change places from step to step, long after all observables are stable.
+    pub sv_metric_floor: f64,
+    /// The run also stops, without having converged, if the largest change doesn't get smaller for this many steps, in which
+    /// no bond grows. With `Eigh`, equal singular values that χ cuts can go on changing for ever. With the others, a run can
+    /// end in a cycle of two environments if χ is small for the site. Then another χ may help.
+    pub plateau_patience: usize,
+    pub projector: ProjectorMethod,
+}
+
+impl Default for CtmConfig {
+    fn default() -> Self {
+        CtmConfig {
+            chi: 16,
+            max_iter: 200,
+            min_iter: 4,
+            conv_tol: 1e-10,
+            sv_floor: 1e-12,
+            sv_metric_floor: 1e-4,
+            plateau_patience: 30,
+            projector: ProjectorMethod::Svd,
+        }
+    }
+}
+
+/// How a run of `CtmEnv::converge` ended.
+#[derive(Debug, Clone, Copy)]
+pub struct CtmInfo {
+    pub converged: bool,
+    pub iterations: usize,
+    /// The last change of the corners' singular values.
+    pub sv_diff: f64,
+}
+
+/// The environment of one site.
+#[derive(Debug, Clone)]
+pub struct CtmEnv<T> {
+    pub c1: Tensor<T>,
+    pub c2: Tensor<T>,
+    pub c3: Tensor<T>,
+    pub c4: Tensor<T>,
+    pub t1: Tensor<T>,
+    pub t2: Tensor<T>,
+    pub t3: Tensor<T>,
+    pub t4: Tensor<T>,
+}
+
+/// Two matrices of shape (bond, k), whose product `first · secondᵀ` stands for the identity on a bond between two corners.
+struct Projectors<T> {
+    first: Tensor<T>,
+    second: Tensor<T>,
+}
+
+/// The projectors for the bond that is the first leg of both matrices, from the singular values of aᵀ·b above `floor` times
+/// the largest. The bond conjugates neither matrix, so this is a transpose, and not an adjoint.
+fn cross_projectors<T: LinalgScalar>(
+    a: &Tensor<T>,
+    b: &Tensor<T>,
+    chi: usize,
+    floor: f64,
+) -> Result<Projectors<T>, TnError> {
+    // aᵀ·b = U·S·Vh, so aᵀ · (b·V·S^-1·Uᴴ·aᵀ) · b is the same matrix again, or its best approximation.
+    let found = svd_truncated(&matmul(&a.t(), b)?, &truncation(chi, None))?;
+    let values: Vec<f64> = found.s.iter_logical().map(|x| T::widen(x)).collect();
+    let k = count_above(&values, floor)?;
+    let weights: Vec<f64> = values[..k].iter().map(|x| 1.0 / x.sqrt()).collect();
+    let v = scale_axis(&adjoint(&first_rows(&found.vh, k)), 1, &weights);
+    let u = scale_axis(&first_columns(&found.u, k).conj(), 1, &weights);
+    Ok(Projectors { first: matmul(b, &v)?, second: matmul(a, &u)? })
+}
+
+/// How many of these descending singular values are above `floor` times the largest, but at least 1.
+fn count_above(values: &[f64], floor: f64) -> Result<usize, TnError> {
+    let Some(&largest) = values.first() else {
+        return refuse("a CTM corner has no elements");
+    };
+    let least = floor * largest.max(1e-300);
+    Ok(values.iter().position(|&x| x <= least).unwrap_or(values.len()).max(1))
+}
+
+/// U·√S of a matrix U·S·Vh, for the singular values above `floor` times the largest. They are divided by the largest.
+fn scaled_basis<T: LinalgScalar>(half: &Tensor<T>, floor: f64) -> Result<Tensor<T>, TnError> {
+    let found = svd(half)?;
+    let values: Vec<f64> = found.s.iter_logical().map(|x| T::widen(x)).collect();
+    let k = count_above(&values, floor)?;
+    let weights: Vec<f64> = values[..k].iter().map(|x| (x / values[0]).sqrt()).collect();
+    Ok(scale_axis(&first_columns(&found.u, k), 1, &weights))
+}
+
+/// The eigenvectors of a·aᴴ + conj(b·bᴴ) with the largest eigenvalues. Each has a real positive number where it is largest,
+/// so that its sign doesn't change from step to step.
+fn isometric_projectors<T: LinalgScalar>(a: &Tensor<T>, b: &Tensor<T>, chi: usize) -> Result<Projectors<T>, TnError> {
+    let density = &matmul(a, &adjoint(a))? + &matmul(&b.conj(), &b.t())?;
+    let n = density.shape()[0];
+    let found = eigh(&density)?;
+    let vectors = found.vectors.contiguous();
+    let from = elements(&vectors);
+    let k = chi.min(n);
+    let mut data = vec![T::zero(); n * k];
+    for j in 0..k {
+        // The eigenvalues are ascending.
+        let column = n - 1 - j;
+        let mut largest = T::one();
+        let mut size = 0.0f64;
+        for i in 0..n {
+            if size_sq(from[i * n + column]) > size {
+                size = size_sq(from[i * n + column]);
+                largest = from[i * n + column];
+            }
+        }
+        let phase = if size > 0.0 { largest * number(1.0 / size.sqrt()) } else { T::one() };
+        for i in 0..n {
+            data[i * k + j] = from[i * n + column] / phase;
+        }
+    }
+    let second = Tensor::from_vec(data, &[n, k])?;
+    Ok(Projectors { first: second.conj(), second })
+}
+
+/// The contraction of the last leg of `a` with the first of `b`, as a matrix from the first two of the three legs that are
+/// left.
+fn grown<T: LinalgScalar>(a: &Tensor<T>, b: &Tensor<T>) -> Result<Tensor<T>, TnError> {
+    let x = tensordot(a, b, &[a.ndim() - 1], &[0])?;
+    let s = x.shape();
+    x.reshape(&[s[0] * s[1], s[2]])
+}
+
+/// An edge (x, bond, x') and a site, contracted over `leg` of the site. `axes` orders the result (x, x', site's other legs) as
+/// (x, y, z, x', y'), and the pairs (x, y) and (x', y') are joined.
+fn grown_edge<T: LinalgScalar>(
+    edge: &Tensor<T>,
+    a: &Tensor<T>,
+    leg: usize,
+    axes: &[usize; 5],
+) -> Result<Tensor<T>, TnError> {
+    let x = tensordot(edge, a, &[1], &[leg])?.permute(axes)?;
+    let s = x.shape();
+    x.reshape(&[s[0] * s[1], s[2], s[3] * s[4]])
+}
+
+/// The side of a site on which a move truncates the bonds.
+#[derive(Debug, Clone, Copy)]
+enum Side {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+/// A quarter of the network of 2 by 2 sites, as a matrix from the legs `axes[..2]` to the others.
+fn quadrant<T: LinalgScalar>(x: &Tensor<T>, axes: &[usize; 4]) -> Result<Tensor<T>, TnError> {
+    let x = x.permute(axes)?;
+    let s = x.shape();
+    divide_by_largest(&x.reshape(&[s[0] * s[1], s[2] * s[3]])?)
+}
+
+impl<T: LinalgScalar> CtmEnv<T> {
+    /// An environment of single sites, whose outer legs are summed with the weights 1/(1 + 0.3 i). Those have no symmetry,
+    /// so a state that breaks one can be found.
+    pub fn init(a: &Tensor<T>) -> Result<Self, TnError> {
+        if a.ndim() != 4 {
+            return refuse("CTM bulk tensor must have 4 legs (u, d, l, r)");
+        }
+        // The legs that are summed, the last one first, and the order of the others.
+        let closed = |legs: &[usize], order: &[usize]| -> Result<Tensor<T>, TnError> {
+            let mut t = a.clone();
+            for &leg in legs {
+                let n = a.shape()[leg];
+                let weights = (0..n).map(|i| number(1.0 / (1.0 + 0.3 * i as f64))).collect();
+                t = tensordot(&t, &Tensor::from_vec(weights, &[n])?, &[leg], &[0])?;
+            }
+            divide_by_largest(&t.permute(order)?.contiguous())
+        };
+        Ok(CtmEnv {
+            c1: closed(&[2, 0], &[0, 1])?,
+            c2: closed(&[3, 0], &[1, 0])?,
+            c3: closed(&[3, 1], &[0, 1])?,
+            c4: closed(&[2, 1], &[0, 1])?,
+            t1: closed(&[0], &[1, 0, 2])?,
+            t2: closed(&[3], &[0, 2, 1])?,
+            t3: closed(&[1], &[1, 0, 2])?,
+            t4: closed(&[2], &[0, 2, 1])?,
+        })
+    }
+
+    /// Each corner with its two edges and a site, from `c1` to `c4`. They are matrices from the vertical bond to the
+    /// horizontal one, and each bond has the environment's leg and then the site's, as in `grown`.
+    fn quadrants(&self, a: &Tensor<T>) -> Result<[Tensor<T>; 4], TnError> {
+        let x = tensordot(&self.c1, &self.t1, &[1], &[0])?; // (T4, u, T1)
+        let x = tensordot(&self.t4, &x, &[0], &[0])?; // (l, T4, u, T1)
+        let first = quadrant(&tensordot(&x, a, &[0, 2], &[2, 0])?, &[0, 2, 1, 3])?; // of (T4, T1, d, r)
+        let x = tensordot(&self.t1, &self.c2, &[2], &[0])?; // (T1, u, T2)
+        let x = tensordot(&x, &self.t2, &[2], &[0])?; // (T1, u, r, T2)
+        let second = quadrant(&tensordot(&x, a, &[1, 2], &[0, 3])?, &[1, 2, 0, 3])?; // of (T1, T2, d, l)
+        let x = tensordot(&self.t3, &self.c3, &[2], &[1])?; // (T3, d, T2)
+        let x = tensordot(&x, &self.t2, &[2], &[2])?; // (T3, d, T2, r)
+        let third = quadrant(&tensordot(&x, a, &[1, 3], &[1, 3])?, &[1, 2, 0, 3])?; // of (T3, T2, u, l)
+        let x = tensordot(&self.c4, &self.t3, &[1], &[0])?; // (T4, d, T3)
+        let x = tensordot(&self.t4, &x, &[2], &[0])?; // (T4, l, d, T3)
+        let fourth = quadrant(&tensordot(&x, a, &[1, 2], &[2, 1])?, &[0, 2, 1, 3])?; // of (T4, T3, u, r)
+        Ok([first, second, third, fourth])
+    }
+
+    /// The projectors for the bond on this side, which is the first leg of both corners.
+    fn projectors(
+        &self,
+        a: &Tensor<T>,
+        side: Side,
+        first: &Tensor<T>,
+        second: &Tensor<T>,
+        cfg: &CtmConfig,
+    ) -> Result<Projectors<T>, TnError> {
+        match cfg.projector {
+            ProjectorMethod::Eigh => return isometric_projectors(first, second, cfg.chi),
+            ProjectorMethod::SvdCorners => return cross_projectors(first, second, cfg.chi, cfg.sv_floor),
+            ProjectorMethod::Svd => {}
+        }
+        let [q1, q2, q3, q4] = self.quadrants(a)?;
+        // Two quadrants, joined at their horizontal or their vertical bond.
+        let row = |p: &Tensor<T>, q: &Tensor<T>| matmul(p, &q.t());
+        let column = |p: &Tensor<T>, q: &Tensor<T>| matmul(&p.t(), q);
+        let (x, y) = match side {
+            Side::Left => (row(&q1, &q2)?, row(&q4, &q3)?),
+            Side::Right => (row(&q2, &q1)?, row(&q3, &q4)?),
+            Side::Up => (column(&q1, &q4)?, column(&q2, &q3)?),
+            Side::Down => (column(&q4, &q1)?, column(&q3, &q2)?),
+        };
+        let floor = cfg.sv_floor.max(10.0 * <T::Part as LinalgReal>::epsilon());
+        cross_projectors(&scaled_basis(&x, floor)?, &scaled_basis(&y, floor)?, cfg.chi, floor)
+    }
+
+    fn move_left(&mut self, a: &Tensor<T>, cfg: &CtmConfig) -> Result<(), TnError> {
+        let above = grown(&self.c1, &self.t1)?; // ((T4, u), T1)
+        let below = grown(&self.c4, &self.t3)?; // ((T4, d), T3)
+        let edge = grown_edge(&self.t4, a, 2, &[0, 2, 4, 1, 3])?; // ((up, u), r, (down, d))
+        let both = self.projectors(a, Side::Left, &above, &below, cfg)?;
+        let (above, edge, below) = truncated(&above, &edge, &below, &both)?;
+        (self.c1, self.t4, self.c4) = (above, edge, below);
+        Ok(())
+    }
+
+    fn move_right(&mut self, a: &Tensor<T>, cfg: &CtmConfig) -> Result<(), TnError> {
+        let above = grown(&self.c2.t(), &self.t1.permute(&[2, 1, 0])?)?; // ((T2, u), T1)
+        let below = grown(&self.c3, &self.t3.permute(&[2, 1, 0])?)?; // ((T2, d), T3)
+        let edge = grown_edge(&self.t2, a, 3, &[0, 2, 4, 1, 3])?; // ((up, u), l, (down, d))
+        let both = self.projectors(a, Side::Right, &above, &below, cfg)?;
+        let (above, edge, below) = truncated(&above, &edge, &below, &both)?;
+        (self.c2, self.t2, self.c3) = (above.t().contiguous(), edge, below);
+        Ok(())
+    }
+
+    fn move_up(&mut self, a: &Tensor<T>, cfg: &CtmConfig) -> Result<(), TnError> {
+        let left = grown(&self.c1.t(), &self.t4)?; // ((T1, l), T4)
+        let right = grown(&self.c2, &self.t2)?; // ((T1, r), T2)
+        let edge = grown_edge(&self.t1, a, 0, &[0, 3, 2, 1, 4])?; // ((left, l), d, (right, r))
+        let both = self.projectors(a, Side::Up, &left, &right, cfg)?;
+        let (left, edge, right) = truncated(&left, &edge, &right, &both)?;
+        (self.c1, self.t1, self.c2) = (left.t().contiguous(), edge, right);
+        Ok(())
+    }
+
+    fn move_down(&mut self, a: &Tensor<T>, cfg: &CtmConfig) -> Result<(), TnError> {
+        let left = grown(&self.c4.t(), &self.t4.permute(&[2, 1, 0])?)?; // ((T3, l), T4)
+        let right = grown(&self.c3.t(), &self.t2.permute(&[2, 1, 0])?)?; // ((T3, r), T2)
+        let edge = grown_edge(&self.t3, a, 1, &[0, 3, 2, 1, 4])?; // ((left, l), u, (right, r))
+        let both = self.projectors(a, Side::Down, &left, &right, cfg)?;
+        let (left, edge, right) = truncated(&left, &edge, &right, &both)?;
+        (self.c4, self.t3, self.c3) = (left.t().contiguous(), edge, right.t().contiguous());
+        Ok(())
+    }
+
+    /// The singular values of each corner, divided by its largest.
+    fn corner_values(&self) -> Result<Vec<Vec<f64>>, TnError> {
+        let mut all = Vec::new();
+        for corner in [&self.c1, &self.c2, &self.c3, &self.c4] {
+            let values: Vec<f64> = svd(corner)?.s.iter_logical().map(|x| T::widen(x)).collect();
+            let largest = values.first().copied().unwrap_or(1.0).max(1e-300);
+            all.push(values.iter().map(|x| x / largest).collect());
+        }
+        Ok(all)
+    }
+
+    /// The environment of the site `a`, after as many steps as `cfg` asks for.
+    pub fn converge(a: &Tensor<T>, cfg: &CtmConfig) -> Result<(Self, CtmInfo), TnError> {
+        let mut env = Self::init(a)?;
+        if a.shape().iter().any(|&d| d != a.shape()[0]) {
+            return refuse(format!("the legs of a CTM bulk tensor must have the same dimension, not {:?}", a.shape()));
+        }
+        let mut last: Option<Vec<Vec<f64>>> = None;
+        let mut info = CtmInfo { converged: false, iterations: 0, sv_diff: f64::INFINITY };
+        let (mut best, mut steps_since) = (f64::INFINITY, 0);
+        // The largest dimension so far of each side's bonds. A bond that grows changes the environment, though the largest
+        // singular values may stay as they are.
+        let mut widest = [0; 4];
+        while info.iterations < cfg.max_iter {
+            env.move_left(a, cfg)?;
+            env.move_right(a, cfg)?;
+            env.move_up(a, cfg)?;
+            env.move_down(a, cfg)?;
+            info.iterations += 1;
+            let values = env.corner_values()?;
+            let edges = [&env.t1, &env.t2, &env.t3, &env.t4];
+            let mut has_grown = false;
+            for i in 0..4 {
+                let bond = edges[i].shape()[0];
+                has_grown = has_grown || bond > widest[i];
+                widest[i] = bond.max(widest[i]);
+            }
+            if let Some(last) = &last {
+                info.sv_diff = 0.0;
+                for i in 0..4 {
+                    info.sv_diff = info.sv_diff.max(largest_change(&last[i], &values[i], cfg.sv_metric_floor));
+                }
+                if info.iterations >= cfg.min_iter && !has_grown && info.sv_diff < cfg.conv_tol {
+                    info.converged = true;
+                    break;
+                }
+                if has_grown || info.sv_diff < best * 0.98 {
+                    best = info.sv_diff;
+                    steps_since = 0;
+                } else {
+                    steps_since += 1;
+                    if steps_since >= cfg.plateau_patience {
+                        break;
+                    }
+                }
+            }
+            last = Some(values);
+        }
+        Ok((env, info))
+    }
+
+    /// The expectation value of an observable of a classical model, whose site with the observable is `x`.
+    pub fn expect_bulk(&self, a: &Tensor<T>, x: &Tensor<T>) -> Result<T, TnError> {
+        let above_left = tensordot(&self.c1, &self.t1, &[1], &[0])?; // (T4, u, C2)
+        let left = tensordot(&self.t4, &above_left, &[0], &[0])?; // (l, C4, u, C2)
+        let right = tensordot(&self.c2, &self.t2, &[1], &[0])?; // (T1, r, C3)
+        let below = tensordot(&self.c4, &self.t3, &[1], &[0])?; // (T4, d, C3)
+        let below = tensordot(&below, &self.c3, &[2], &[1])?; // (T4, d, T2)
+        let with = |site: &Tensor<T>| -> Result<T, TnError> {
+            let all = tensordot(&left, site, &[0, 2], &[2, 0])?; // (C4, C2, d, r)
+            let all = tensordot(&all, &right, &[1, 3], &[0, 1])?; // (C4, d, C3)
+            Ok(only(&tensordot(&all, &below, &[0, 1, 2], &[0, 1, 2])?))
+        };
+        Ok(with(x)? / with(a)?)
+    }
+}
+
+/// Truncates the bonds between two grown corners and the grown edge between them, and normalizes all three. Each corner has
+/// the bond as its first leg, also in the result.
+fn truncated<T: LinalgScalar>(
+    a: &Tensor<T>,
+    edge: &Tensor<T>,
+    b: &Tensor<T>,
+    both: &Projectors<T>,
+) -> Result<(Tensor<T>, Tensor<T>, Tensor<T>), TnError> {
+    let Projectors { first, second } = both;
+    let new_a = tensordot(first, a, &[0], &[0])?;
+    let new_b = tensordot(second, b, &[0], &[0])?;
+    let new_edge = tensordot(&tensordot(second, edge, &[0], &[0])?, first, &[2], &[0])?;
+    Ok((divide_by_largest(&new_a)?, divide_by_largest(&new_edge)?, divide_by_largest(&new_b)?))
+}
+
+/// The largest difference between two values at the same place, if one of them is above `floor`. The shorter list counts as
+/// having zeros at its end.
+fn largest_change(a: &[f64], b: &[f64], floor: f64) -> f64 {
+    let mut change = 0.0f64;
+    for i in 0..a.len().max(b.len()) {
+        let x = a.get(i).copied().unwrap_or(0.0);
+        let y = b.get(i).copied().unwrap_or(0.0);
+        if x.max(y) > floor {
+            change = change.max((x - y).abs());
+        }
+    }
+    change
+}
+
+fn check_ipeps<T: LinalgScalar>(a: &Tensor<T>) -> Result<(), TnError> {
+    if a.ndim() != 5 {
+        return refuse("iPEPS site tensor must have 5 legs (u, d, l, r, s)");
+    }
+    Ok(())
+}
+
+/// The product of an iPEPS tensor (u, d, l, r, physical) and its conjugate, summed over the physical leg. Each leg is one of
+/// the tensor with the same one of the conjugate.
+pub fn double_layer<T: LinalgScalar>(a: &Tensor<T>) -> Result<Tensor<T>, TnError> {
+    check_ipeps(a)?;
+    let x = tensordot(a, &a.conj(), &[4], &[4])?.permute(&[0, 4, 1, 5, 2, 6, 3, 7])?;
+    x.reshape(&joined_legs(a))
+}
+
+/// The same with both physical legs left at the end, that of the tensor first.
+fn double_layer_open<T: LinalgScalar>(a: &Tensor<T>) -> Result<Tensor<T>, TnError> {
+    check_ipeps(a)?;
+    let d = a.shape()[4];
+    let x = tensordot(a, &a.conj(), &[], &[])?.permute(&[0, 5, 1, 6, 2, 7, 3, 8, 4, 9])?;
+    let mut shape = joined_legs(a);
+    shape.extend_from_slice(&[d, d]);
+    x.reshape(&shape)
+}
+
+fn joined_legs<T: LinalgScalar>(a: &Tensor<T>) -> Vec<usize> {
+    a.shape()[..4].iter().map(|&d| d * d).collect()
+}
+
+/// Divides a density matrix by its trace, and then takes the mean of it and its adjoint.
+fn normalized_density<T: LinalgScalar>(m: &Tensor<T>) -> Result<Tensor<T>, TnError> {
+    let mut trace = T::zero();
+    for i in 0..m.shape()[0] {
+        trace += m.get(&[i, i]).expect("in range");
+    }
+    if size_sq(trace) == 0.0 {
+        return refuse("RDM contracted to zero");
+    }
+    let m = m.scale(T::one() / trace);
+    Ok((&m + &adjoint(&m)).scale(number(0.5)))
+}
+
+/// From the legs (s1, s1', s2, s2') to a normalized density matrix with the legs (s1, s2, s1', s2').
+fn two_site_density<T: LinalgScalar>(x: &Tensor<T>) -> Result<Tensor<T>, TnError> {
+    let x = x.permute(&[0, 2, 1, 3])?;
+    let d = x.shape()[0];
+    normalized_density(&x.reshape(&[d * d, d * d])?)?.reshape(&[d, d, d, d])
+}
+
+/// The density matrix of a site and the one on its right, with the legs (s1, s2, s1', s2'). The last two are the conjugate
+/// tensor's.
+pub fn rdm2x1<T: LinalgScalar>(a: &Tensor<T>, env: &CtmEnv<T>) -> Result<Tensor<T>, TnError> {
+    let open = double_layer_open(a)?;
+    let x = tensordot(&env.c1, &env.t1, &[1], &[0])?; // (T4, u, T1)
+    let x = tensordot(&x, &env.t4, &[0], &[0])?; // (u, T1, l, C4)
+    let y = tensordot(&env.c4, &env.t3, &[1], &[0])?; // (T4, d, T3)
+    let left = tensordot(&x, &y, &[3], &[0])?; // (u, T1, l, d, T3)
+    let left = tensordot(&left, &open, &[0, 3, 2], &[0, 1, 2])?; // (T1, T3, r, s, s')
+
+    let x = tensordot(&env.t1, &env.c2, &[2], &[0])?; // (T1, u, T2)
+    let x = tensordot(&x, &env.t2, &[2], &[0])?; // (T1, u, r, C3)
+    let y = tensordot(&env.t3, &env.c3, &[2], &[1])?; // (T3, d, T2)
+    let right = tensordot(&x, &y, &[3], &[2])?; // (T1, u, r, T3, d)
+    let right = tensordot(&right, &open, &[1, 4, 2], &[0, 1, 3])?; // (T1, T3, l, s, s')
+    two_site_density(&tensordot(&left, &right, &[0, 1, 2], &[0, 1, 2])?)
+}
+
+/// The density matrix of a site and the one below it, in the same way.
+pub fn rdm1x2<T: LinalgScalar>(a: &Tensor<T>, env: &CtmEnv<T>) -> Result<Tensor<T>, TnError> {
+    let open = double_layer_open(a)?;
+    let x = tensordot(&env.c1, &env.t1, &[1], &[0])?; // (T4, u, C2)
+    let x = tensordot(&x, &env.c2, &[2], &[0])?; // (T4, u, T2)
+    let x = tensordot(&x, &env.t4, &[0], &[0])?; // (u, T2, l, T4)
+    let above = tensordot(&x, &env.t2, &[1], &[0])?; // (u, l, T4, r, T2)
+    let above = tensordot(&above, &open, &[0, 1, 3], &[0, 2, 3])?; // (T4, T2, d, s, s')
+
+    let x = tensordot(&env.c4, &env.t3, &[1], &[0])?; // (T4, d, C3)
+    let x = tensordot(&x, &env.c3, &[2], &[1])?; // (T4, d, T2)
+    let x = tensordot(&env.t4, &x, &[2], &[0])?; // (T4, l, d, T2)
+    let below = tensordot(&x, &env.t2, &[3], &[2])?; // (T4, l, d, T2, r)
+    let below = tensordot(&below, &open, &[2, 1, 4], &[1, 2, 3])?; // (T4, T2, u, s, s')
+    two_site_density(&tensordot(&above, &below, &[0, 1, 2], &[0, 1, 2])?)
+}
+
+/// The density matrix of one site, from `rdm2x1`. Its second leg is the conjugate tensor's.
+pub fn rdm1<T: LinalgScalar>(a: &Tensor<T>, env: &CtmEnv<T>) -> Result<Tensor<T>, TnError> {
+    let both = rdm2x1(a, env)?;
+    let d = both.shape()[0];
+    let mut data = Vec::with_capacity(d * d);
+    for s in 0..d {
+        for t in 0..d {
+            let mut sum = T::zero();
+            for other in 0..d {
+                sum += both.get(&[s, other, t, other]).expect("in range");
+            }
+            data.push(sum);
+        }
+    }
+    normalized_density(&Tensor::from_vec(data, &[d, d])?)
+}
+
+/// The energy per site: the expectation values of an operator on two neighbours, side by side and one above the other. Its
+/// legs are (o1, o2, i1, i2), as those of `two_site_gate`.
+pub fn energy_ctm<T: LinalgScalar>(a: &Tensor<T>, env: &CtmEnv<T>, gate: &Tensor<T>) -> Result<f64, TnError> {
+    let value = |density: &Tensor<T>| -> Result<f64, TnError> {
+        Ok(real(only(&tensordot(density, gate, &[0, 1, 2, 3], &[2, 3, 0, 1])?)))
+    };
+    Ok(value(&rdm2x1(a, env)?)? + value(&rdm1x2(a, env)?)?)
+}
+
+#[cfg(test)]
+mod tests;

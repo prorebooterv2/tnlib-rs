@@ -1,0 +1,1 @@
+../../../../crates/tn-core/tests/opt_einsum_paths.rs

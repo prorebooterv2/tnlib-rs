@@ -1,0 +1,76 @@
+//! Time evolution of a finite chain by the time-dependent variational principle, one site at a time (Haegeman et al.,
+//! arXiv:1408.5056).
+//!
+//! A step sweeps to the right and back. Each site goes forward by half a step, and each matrix between two sites back by
+//! half a step. The bonds keep their dimensions, so the first state has to have large enough ones, for example from a few
+//! steps of TEBD.
+
+use crate::chain::Chain;
+use crate::mpo::Mpo;
+use crate::mps::{Mps, split_left, split_right};
+use crate::tools::number;
+use tn_core::{TnError, tensordot};
+use tn_linalg::{LinalgScalar, lanczos_expm};
+
+#[derive(Debug, Clone)]
+pub struct TdvpConfig {
+    pub lanczos_max_iter: usize,
+    pub lanczos_tol: f64,
+}
+
+impl Default for TdvpConfig {
+    fn default() -> Self {
+        TdvpConfig { lanczos_max_iter: 30, lanczos_tol: 1e-12 }
+    }
+}
+
+pub struct Tdvp;
+
+impl Tdvp {
+    /// Applies exp(τ·H) in `n_steps` steps, with an error of second order in τ. τ is -i·dt in real time, and -dt in
+    /// imaginary time. The state is normalized after each step.
+    pub fn evolve<T: LinalgScalar>(
+        mpo: &Mpo<T>,
+        psi0: &Mps<T>,
+        tau: T,
+        n_steps: usize,
+        cfg: &TdvpConfig,
+    ) -> Result<Mps<T>, TnError> {
+        let mut chain = Chain::new(mpo, psi0, 2, "1-site TDVP")?;
+        let last = chain.length() - 1;
+        let half = tau * number(0.5);
+        let back = -half;
+        let (most, tol) = (cfg.lanczos_max_iter, cfg.lanczos_tol);
+        for _ in 0..n_steps {
+            for k in 0..last + 1 {
+                let site = lanczos_expm(&chain.one_site(k), chain.psi.site(k), half, most, tol)?;
+                if k == last {
+                    chain.psi.set_site(k, site);
+                } else {
+                    let (q, r) = split_right(&site)?;
+                    chain.psi.set_site(k, q);
+                    chain.update_left(k)?;
+                    let center = lanczos_expm(&chain.bond(k + 1), &r, back, most, tol)?;
+                    chain.psi.set_site(k + 1, tensordot(&center, chain.psi.site(k + 1), &[1], &[0])?);
+                }
+            }
+            for k in (0..last + 1).rev() {
+                let site = lanczos_expm(&chain.one_site(k), chain.psi.site(k), half, most, tol)?;
+                if k == 0 {
+                    chain.psi.set_site(k, site);
+                } else {
+                    let (l, q) = split_left(&site)?;
+                    chain.psi.set_site(k, q);
+                    chain.update_right(k)?;
+                    let center = lanczos_expm(&chain.bond(k), &l, back, most, tol)?;
+                    chain.psi.set_site(k - 1, tensordot(chain.psi.site(k - 1), &center, &[2], &[0])?);
+                }
+            }
+            chain.psi.normalize()?;
+        }
+        Ok(chain.psi)
+    }
+}
+
+#[cfg(test)]
+mod tests;

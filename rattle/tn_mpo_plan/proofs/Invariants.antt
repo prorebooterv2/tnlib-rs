@@ -1,0 +1,63 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.tn_mpo_plan.crate.given use
+    add_route-given, assign-given, fit-given, free_channel-given, lay_out-given, sorted_pairs-given
+from Rattle.tn_mpo_plan.specs use
+    Assigned, Each, Fits, IsPair, all_steps_of, idle, pairs, passes, singles, term_of
+from Rattle.tn_mpo_plan.types use First
+from native.List use get_or, length
+from std.List use map, ◌++◌, ◌∷◌
+from std.Logic use ◌↔◌
+from std.Path use ◌≡◌
+
+abbrev pub fit {𝓁} : fit-given {𝓁, _}
+fit = record {
+  loop-span = λ now. Fits now.sites now.span-iterator ↔ Fits now.sites now.spans.now;
+}
+
+abbrev pub sorted_pairs {𝓁} : sorted_pairs-given {𝓁, _}
+sorted_pairs = record {
+  loop-span = λ now.
+    (now.pairs ++ pairs now.index now.span-iterator ≡ pairs 0 now.spans.now)
+    × (now.index + length now.span-iterator ≡ length now.spans.now);
+}
+
+abbrev pub assign {𝓁} : assign-given {𝓁, _}
+assign = record {
+  loop-term = λ now.
+    (map term_of now.routes ++ now.term-iterator ≡ now.pairs.now) × Assigned now.routes now.free
+    × Each IsPair now.term-iterator;
+}
+
+abbrev pub free_channel {𝓁} : free_channel-given {𝓁, _}
+free_channel = record {
+  loop-channel = λ now.
+    (now.channel ≤ length now.free.now) × ((i : ℕ) → i < now.channel → now.site < get_or now.free.now i 0);
+  loop-channel-measure = λ now. length now.free - now.channel;
+}
+
+abbrev pub lay_out {𝓁} : lay_out-given {𝓁, _}
+lay_out = record {
+  loop-site = λ now.
+    now.steps ++ idle now.last (now.site-end - now.site) now.site ≡ idle now.last now.args.sites 0;
+  loop-span = λ now.
+    (now.steps ++ all_steps_of now.last (singles now.index now.span-iterator)
+      ≡ idle now.last now.args.sites 0 ++ all_steps_of now.last (singles 0 now.spans.now))
+    × (now.index + length now.span-iterator ≡ length now.spans.now);
+  loop-route = λ now.
+    (now.steps ++ all_steps_of now.last now.route-iterator
+      ≡ idle now.last now.args.sites 0 ++ all_steps_of now.last (singles 0 now.spans.now ++ now.routes.now))
+    × Each IsPair (map term_of now.route-iterator)
+    × Each (λ route. suc route.channel < now.last) now.route-iterator;
+}
+
+abbrev pub add_route {𝓁} : add_route-given {𝓁, _}
+add_route = record {
+  loop-site = λ now.
+    now.steps.old ++ passes now.own (now.site-end - now.site) now.site
+    ≡ now.args.steps.old
+      ++ record { site = now.route.span.first; left = 0; right = now.own; op = First now.route.index }
+      ∷ passes now.own (now.route.span.last - suc now.route.span.first) (suc now.route.span.first);
+}

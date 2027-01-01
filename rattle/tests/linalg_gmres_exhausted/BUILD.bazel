@@ -1,0 +1,22 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# A port of crates/tn-linalg/tests/gmres_exhausted.rs, whose bounds on T are others here.
+rattle_library(
+    name = "linalg_gmres_exhausted",
+    proved = False,
+    deps = [
+        "//num_complex",
+        "//tn_core",
+        "//tn_linalg",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "linalg_gmres_exhausted_test",
+    size = "small",
+    crate = ":linalg_gmres_exhausted",
+    o3 = True,
+    proved = False,
+    whole_program = True,
+)

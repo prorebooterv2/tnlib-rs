@@ -1,0 +1,33 @@
+tnlib-rs
+Copyright 2026 tnlib-rs contributors
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+tenax, https://github.com/tenax-lab/tenax
+Copyright 2025 Tenax Lab
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+  Parts of tnlib-rs are ported from tenax, or follow it closely. They were rewritten
+  from Python into Rust and changed; docs/book/src/deviations.md lists where they
+  behave differently on purpose.
+
+  crates/tn-linalg/src/truncate.rs     truncation of a spectrum (linalg.py)
+  crates/tn-sym/src/                   symmetries, TensorIndex and its rules, block-sparse
+                                       tensors, their contraction and decompositions
+                                       (core/index.py, core/symmetry.py, core/tensor.py,
+                                       linalg.py)
+  crates/tn-net/src/                   labels, and the dialect of .net files
+  crates/tn-alg/src/                   DMRG, iDMRG, TRG and HOTRG, CTMRG (including
+                                       _rdm2x1 and _rdm1x2), iPEPS simple update
+  rattle/tn_linalg, tn_sym, tn_net, tn_alg
+                                       ports of the crates above to Rattle
+  docs/refs/                           notes on how tenax does these things
+  tools/gen_*.py, and the fixtures in the tests that name tenax
+                                       values computed with tenax
+
+Cytnx, https://github.com/Cytnx-dev/Cytnx
+Copyright 2019- Kai-Hsin Wu, Apache License, Version 2.0
+
+  The conventions of ncon and of .net files follow Cytnx. No code is copied from it.
+
+Sources of the Rattle port (num-complex, LAPACK) are listed in rattle/README.md, and
+LAPACK's license is in rattle/tn_linalg/COPYING.LAPACK.

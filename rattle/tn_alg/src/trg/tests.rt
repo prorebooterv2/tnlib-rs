@@ -1,0 +1,100 @@
+//! The Rust crate's tests, with their tolerances, and one of our own. The one with more states is in `tests/alg_heavy`.
+
+use super::*;
+use crate::testing::in_other_bases;
+
+#[test]
+fn ising_tensor_reproduces_2x2_torus_partition_function() {
+    let beta = 0.4;
+    let t = ising_tensor(beta, 1.0).unwrap();
+    // Four sites, where each two neighbours have two bonds, since the lattice wraps around.
+    let mut z_tn = 0.0;
+    for u0 in 0..2 {
+        for d0 in 0..2 {
+            for l0 in 0..2 {
+                for r0 in 0..2 {
+                    for u1 in 0..2 {
+                        for d1 in 0..2 {
+                            for l1 in 0..2 {
+                                for r1 in 0..2 {
+                                    z_tn += t.get(&[u0, d0, l0, r0]).unwrap()
+                                        * t.get(&[u1, d1, r0, l0]).unwrap()
+                                        * t.get(&[d0, u0, l1, r1]).unwrap()
+                                        * t.get(&[d1, u1, r1, l1]).unwrap();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // The sum over the 4 spins, with 8 bonds.
+    let s = [1.0f64, -1.0];
+    let mut z_bf = 0.0;
+    for a in 0..2 {
+        for b in 0..2 {
+            for c in 0..2 {
+                for d in 0..2 {
+                    let (sa, sb, sc, sd) = (s[a], s[b], s[c], s[d]);
+                    let e = 2.0 * (sa * sb + sc * sd + sa * sc + sb * sd);
+                    z_bf += (beta * e).exp();
+                }
+            }
+        }
+    }
+    assert!((z_tn - z_bf).abs() < 1e-10 * z_bf, "TN Z = {z_tn}, brute force = {z_bf}");
+}
+
+#[test]
+fn onsager_reference_matches_catalan_constant_at_criticality() {
+    let bc = ising_beta_critical();
+    // At the critical point, ln Z per site is ln 2 / 2 + 2G/π, with Catalan's constant G.
+    let catalan = 0.915_965_594_177_219_f64;
+    let expected = 2.0f64.ln() / 2.0 + 2.0 * catalan / std::f64::consts::PI;
+    let f = ising_free_energy_exact(bc, 1.0);
+    let log_z = -bc * f;
+    assert!((log_z - expected).abs() < 1e-9, "log Z/N = {log_z}, exact = {expected}");
+}
+
+#[test]
+fn trg_matches_onsager_chi8() {
+    let cfg = TrgConfig { max_bond_dim: 8, num_steps: 30, svd_trunc_err: None };
+    for (beta, tol) in [(1.0 / 3.0, 1e-4), (0.5, 2e-5), (ising_beta_critical(), 5e-4)] {
+        let t = ising_tensor(beta, 1.0).unwrap();
+        let f = Trg::free_energy(&t, beta, &cfg).unwrap();
+        let exact = ising_free_energy_exact(beta, 1.0);
+        let errv = (f - exact).abs();
+        println!("TRG chi=8 beta={beta:.6}: f = {f:.10}, exact = {exact:.10}, err = {errv:.2e}");
+        assert!(errv < tol, "beta = {beta}: err {errv:.2e} exceeds {tol:.0e}");
+    }
+}
+
+#[test]
+fn hotrg_matches_onsager_chi8() {
+    let cfg = TrgConfig { max_bond_dim: 8, num_steps: 30, svd_trunc_err: None };
+    for (beta, tol) in [(1.0 / 3.0, 2e-6), (0.5, 1e-5), (ising_beta_critical(), 1e-3)] {
+        let t = ising_tensor(beta, 1.0).unwrap();
+        let f = Hotrg::free_energy(&t, beta, &cfg).unwrap();
+        let exact = ising_free_energy_exact(beta, 1.0);
+        let errv = (f - exact).abs();
+        println!("HOTRG chi=8 beta={beta:.6}: f = {f:.10}, exact = {exact:.10}, err = {errv:.2e}");
+        assert!(errv < tol, "beta = {beta}: err {errv:.2e} exceeds {tol:.0e}");
+    }
+}
+
+/// Unitary matrices on the bonds cancel, so they change nothing but the numbers of the site, which become complex.
+#[test]
+fn complex_bond_bases_keep_the_free_energy() {
+    let cfg = TrgConfig { max_bond_dim: 8, num_steps: 20, svd_trunc_err: None };
+    for beta in [0.3, 0.44, 0.5] {
+        let t = ising_tensor(beta, 1.0).unwrap();
+        for seed in 0..4 {
+            let other = in_other_bases(&t, seed);
+            let (f, g) = (Trg::free_energy(&t, beta, &cfg).unwrap(), Trg::free_energy(&other, beta, &cfg).unwrap());
+            assert!((f - g).abs() < 1e-10, "TRG {f} and {g}");
+            let (f, g) = (Hotrg::free_energy(&t, beta, &cfg).unwrap(), Hotrg::free_energy(&other, beta, &cfg).unwrap());
+            assert!((f - g).abs() < 1e-10, "HOTRG {f} and {g}");
+        }
+    }
+}

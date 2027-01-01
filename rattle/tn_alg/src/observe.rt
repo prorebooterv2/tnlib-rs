@@ -1,0 +1,32 @@
+//! What a run of DMRG tells an observer. The observer may block, which slows the run down for an animation, and it stops the
+//! run by returning `false`.
+
+/// One optimized bond.
+#[derive(Debug, Clone)]
+pub struct BondUpdate {
+    pub sweep: usize,
+    /// Bond `k` is between the sites `k` and `k + 1`.
+    pub bond: usize,
+    pub moving_right: bool,
+    /// The lowest eigenvalue of the effective Hamiltonian of the two sites.
+    pub energy: f64,
+    /// The kept singular values, whose squares add up to 1.
+    pub spectrum: Vec<f64>,
+    /// The 2-norm of the dropped values, relative to that of all.
+    pub truncation_err: f64,
+    /// The number of kept values.
+    pub bond_dim: usize,
+    /// The charge and dimension of each sector, only from a run with a symmetry.
+    pub sectors: Option<Vec<(i64, usize)>>,
+    /// ⟨Sz⟩ of the two sites, if they have two states each.
+    pub site_sz: Option<(f64, f64)>,
+    /// ⟨Sx⟩ in the same way. With a symmetry it is always zero, and `None`.
+    pub site_sx: Option<(f64, f64)>,
+}
+
+#[derive(Debug, Clone)]
+pub enum DmrgEvent {
+    Bond(BondUpdate),
+    SweepDone { sweep: usize, energy: f64 },
+    Done { energy: f64 },
+}

@@ -1,0 +1,331 @@
+//! SVD and QR of symmetric tensors, one matrix for each charge of the new bond (docs/refs/m10-block-decomp.md).
+
+use crate::index::TensorIndex;
+use crate::refuse;
+use crate::symmetry::{Flow, Symmetry};
+use crate::tensor::{BlockKey, SymmetricTensor, block_shape, gate_fermionic};
+use std::collections::BTreeMap;
+use tn_core::{Scalar, Tensor, TnError};
+use tn_linalg::{LinalgScalar, SvdResult, TruncationSpec, qr, svd, truncate_spectrum};
+
+/// The legs with these labels. Together, the two lists have to name each leg once.
+fn partition_axes(
+    indices: &[TensorIndex],
+    left: &[&str],
+    right: &[&str],
+) -> Result<(Vec<usize>, Vec<usize>), TnError> {
+    let axes = (find_axes(indices, left)?, find_axes(indices, right)?);
+    let mut seen = vec![false; indices.len()];
+    for &i in axes.0.iter().chain(axes.1.iter()) {
+        if seen[i] {
+            return refuse(format!("label {:?} used twice in the partition", indices[i].label()));
+        }
+        seen[i] = true;
+    }
+    if seen.contains(&false) {
+        return refuse("left_labels + right_labels must cover every leg exactly once".to_string());
+    }
+    Ok(axes)
+}
+
+fn find_axes(indices: &[TensorIndex], labels: &[&str]) -> Result<Vec<usize>, TnError> {
+    let mut axes = Vec::with_capacity(labels.len());
+    for &label in labels {
+        match indices.iter().position(|i| i.label() == label) {
+            Some(i) => axes.push(i),
+            None => return refuse(format!("no leg labeled {label:?}")),
+        }
+    }
+    Ok(axes)
+}
+
+/// The charges of some legs, with the block's shape in them, and where its rows or columns are in a sector's matrix.
+struct Part {
+    key: BlockKey,
+    shape: Vec<usize>,
+    start: usize,
+    size: usize,
+}
+
+/// The place of the part with this key, which is added at the end if it is new.
+fn place_of(parts: &mut Vec<Part>, key: BlockKey, indices: &[TensorIndex]) -> usize {
+    if let Some(i) = parts.iter().position(|part| part.key == key) {
+        return i;
+    }
+    let shape = block_shape(indices, &key);
+    let size = shape.iter().product();
+    let start = match parts.last() {
+        Some(last) => last.start + last.size,
+        None => 0,
+    };
+    parts.push(Part { key, shape, start, size });
+    parts.len() - 1
+}
+
+fn total(parts: &[Part]) -> usize {
+    match parts.last() {
+        Some(last) => last.start + last.size,
+        None => 0,
+    }
+}
+
+/// All blocks whose left legs have the same net charge.
+struct Sector<T> {
+    charge: i64,
+    rows: Vec<Part>,
+    columns: Vec<Part>,
+    matrix: Tensor<T>,
+}
+
+/// A tensor whose legs are split into two groups.
+struct Split {
+    symmetry: Symmetry,
+    left_axes: Vec<usize>,
+    right_axes: Vec<usize>,
+    left: Vec<TensorIndex>,
+    right: Vec<TensorIndex>,
+}
+
+fn split_legs(indices: &[TensorIndex], left: &[&str], right: &[&str]) -> Result<Split, TnError> {
+    let Some(first) = indices.first() else {
+        return refuse("a tensor of rank 0 has no legs to split".to_string());
+    };
+    let (left_axes, right_axes) = partition_axes(indices, left, right)?;
+    Ok(Split {
+        symmetry: first.symmetry().clone(),
+        left: left_axes.iter().map(|&i| indices[i].clone()).collect(),
+        right: right_axes.iter().map(|&i| indices[i].clone()).collect(),
+        left_axes,
+        right_axes,
+    })
+}
+
+/// The sectors that have elements, ascending by charge. A sector's parts are in the order in which the blocks have them.
+fn assemble_sectors<T: Scalar>(t: &SymmetricTensor<T>, split: &Split) -> Result<Vec<Sector<T>>, TnError> {
+    let mut grouped: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
+    let blocks = t.block_list();
+    for i in 0..blocks.len() {
+        let mut net = split.symmetry.identity();
+        for j in 0..split.left.len() {
+            let q = blocks[i].0[split.left_axes[j]];
+            net = split.symmetry.fuse(net, split.symmetry.flow_charge(split.left[j].flow(), q));
+        }
+        match grouped.get_mut(&net) {
+            Some(list) => list.push(i),
+            None => {
+                grouped.insert(net, vec![i]);
+            }
+        }
+    }
+    let mut axes = split.left_axes.clone();
+    axes.extend_from_slice(&split.right_axes);
+    let mut sectors = Vec::with_capacity(grouped.len());
+    for (charge, members) in grouped {
+        let (mut rows, mut columns) = (Vec::new(), Vec::new());
+        let mut places = Vec::with_capacity(members.len());
+        for &i in &members {
+            let key = &blocks[i].0;
+            let left_key = split.left_axes.iter().map(|&a| key[a]).collect();
+            let right_key = split.right_axes.iter().map(|&a| key[a]).collect();
+            places.push((place_of(&mut rows, left_key, &split.left), place_of(&mut columns, right_key, &split.right)));
+        }
+        let (m, n) = (total(&rows), total(&columns));
+        if m == 0 || n == 0 {
+            continue;
+        }
+        let mut data = vec![T::zero(); m * n];
+        for i in 0..members.len() {
+            let block = blocks[members[i]].1.permute(&axes)?.contiguous();
+            let from = block.contiguous_slice().expect("contiguous() is canonical");
+            let (row, column) = (&rows[places[i].0], &columns[places[i].1]);
+            for r in 0..row.size {
+                let at = (row.start + r) * n + column.start;
+                data[at..at + column.size].copy_from_slice(&from[r * column.size..(r + 1) * column.size]);
+            }
+        }
+        sectors.push(Sector { charge, rows, columns, matrix: Tensor::from_vec(data, &[m, n])? });
+    }
+    Ok(sectors)
+}
+
+/// Cuts the first `kept` columns of a sector's left factor into blocks. The bond is their last leg.
+fn push_left_blocks<T: Scalar>(
+    sector: &Sector<T>,
+    factor: &Tensor<T>,
+    kept: usize,
+    blocks: &mut Vec<(BlockKey, Tensor<T>)>,
+) -> Result<(), TnError> {
+    let factor = factor.contiguous();
+    let from = factor.contiguous_slice().expect("contiguous() is canonical");
+    let width = factor.shape()[1];
+    for part in &sector.rows {
+        let mut data = Vec::with_capacity(part.size * kept);
+        for r in part.start..part.start + part.size {
+            data.extend_from_slice(&from[r * width..r * width + kept]);
+        }
+        let (mut key, mut shape) = (part.key.clone(), part.shape.clone());
+        key.push(sector.charge);
+        shape.push(kept);
+        blocks.push((key, Tensor::from_vec(data, &shape)?));
+    }
+    Ok(())
+}
+
+/// Cuts the first `kept` rows of a sector's right factor into blocks. The bond is their first leg.
+fn push_right_blocks<T: Scalar>(
+    sector: &Sector<T>,
+    factor: &Tensor<T>,
+    kept: usize,
+    blocks: &mut Vec<(BlockKey, Tensor<T>)>,
+) -> Result<(), TnError> {
+    let factor = factor.contiguous();
+    let from = factor.contiguous_slice().expect("contiguous() is canonical");
+    let width = factor.shape()[1];
+    for part in &sector.columns {
+        let mut data = Vec::with_capacity(kept * part.size);
+        for r in 0..kept {
+            let at = r * width + part.start;
+            data.extend_from_slice(&from[at..at + part.size]);
+        }
+        let (mut key, mut shape) = (vec![sector.charge], vec![kept]);
+        key.extend_from_slice(&part.key);
+        shape.extend_from_slice(&part.shape);
+        blocks.push((key, Tensor::from_vec(data, &shape)?));
+    }
+    Ok(())
+}
+
+/// The two factors, from their blocks and the charge of each state of the new bond.
+fn join_factors<T: Scalar>(
+    split: Split,
+    left_blocks: Vec<(BlockKey, Tensor<T>)>,
+    right_blocks: Vec<(BlockKey, Tensor<T>)>,
+    bond_charges: &[i64],
+    bond_label: &str,
+) -> Result<(SymmetricTensor<T>, SymmetricTensor<T>), TnError> {
+    let Split { symmetry, left, right, .. } = split;
+    let bond = TensorIndex::from_charges(symmetry, bond_charges, Flow::Out, bond_label)?;
+    let mut right_indices = vec![bond.flip_flow()];
+    right_indices.extend(right);
+    let mut left_indices = left;
+    left_indices.push(bond);
+    Ok((
+        SymmetricTensor::from_unsorted(left_blocks, left_indices),
+        SymmetricTensor::from_unsorted(right_blocks, right_indices),
+    ))
+}
+
+/// What is left of an SVD after its truncation.
+pub struct SymSvd<T> {
+    /// The left legs, and then the bond, with direction `Out`.
+    pub u: SymmetricTensor<T>,
+    /// The singular values that were kept, descending, divided by their sum if that was asked for. Value `i` belongs to
+    /// state `i` of the bond.
+    pub s: Vec<f64>,
+    /// The bond, with direction `In`, and then the right legs.
+    pub vh: SymmetricTensor<T>,
+    /// All singular values, descending, and never divided.
+    pub s_full: Vec<f64>,
+    /// The 2-norm of the dropped values, relative to that of all.
+    pub truncation_err: f64,
+}
+
+/// A singular value, and the place in the list of sectors of the one that it is from.
+#[derive(Clone, Copy)]
+struct Value {
+    size: f64,
+    sector: usize,
+}
+
+/// The singular values of all sectors, descending. Equal ones are in the order of their sectors.
+fn merge_values<T: LinalgScalar>(factors: &[SvdResult<T>]) -> Vec<Value> {
+    let mut values = Vec::new();
+    for sector in 0..factors.len() {
+        for x in factors[sector].s.iter_logical() {
+            values.push(Value { size: T::widen(x), sector });
+        }
+    }
+    values.sort_by(|a, b| b.size.partial_cmp(&a.size).expect("svd gives no NaN"));
+    values
+}
+
+/// The SVD between two groups of legs. The truncation takes the values of all sectors together.
+pub fn svd_sym<T: LinalgScalar>(
+    t: &SymmetricTensor<T>,
+    left_labels: &[&str],
+    right_labels: &[&str],
+    new_bond_label: &str,
+    spec: &TruncationSpec,
+) -> Result<SymSvd<T>, TnError> {
+    gate_fermionic(t.indices(), "svd_sym on fermionic symmetries requires Koszul signs (M21)")?;
+    let split = split_legs(t.indices(), left_labels, right_labels)?;
+    let sectors = assemble_sectors(t, &split)?;
+    let mut factors: Vec<SvdResult<T>> = Vec::with_capacity(sectors.len());
+    for sector in &sectors {
+        factors.push(svd(&sector.matrix)?);
+    }
+
+    let values = merge_values(&factors);
+    let s_full: Vec<f64> = values.iter().map(|value| value.size).collect();
+    let truncation = truncate_spectrum(&s_full, spec);
+    let kept = &values[..truncation.n_keep];
+    let mut s = s_full[..truncation.n_keep].to_vec();
+    let sum: f64 = s.iter().sum();
+    if spec.normalize && sum > 0.0 {
+        for x in &mut s {
+            *x /= sum;
+        }
+    }
+
+    // Each sector's values are descending, so it keeps its first ones.
+    let mut counts = vec![0; sectors.len()];
+    let mut bond_charges = Vec::with_capacity(kept.len());
+    for value in kept {
+        counts[value.sector] += 1;
+        bond_charges.push(sectors[value.sector].charge);
+    }
+    let (mut u_blocks, mut vh_blocks) = (Vec::new(), Vec::new());
+    for i in 0..sectors.len() {
+        if counts[i] > 0 {
+            push_left_blocks(&sectors[i], &factors[i].u, counts[i], &mut u_blocks)?;
+            push_right_blocks(&sectors[i], &factors[i].vh, counts[i], &mut vh_blocks)?;
+        }
+    }
+    let (u, vh) = join_factors(split, u_blocks, vh_blocks, &bond_charges, new_bond_label)?;
+    Ok(SymSvd { u, s, vh, s_full, truncation_err: truncation.truncation_err })
+}
+
+pub struct SymQr<T> {
+    /// The left legs, and then the bond, with direction `Out`. Its columns are orthonormal.
+    pub q: SymmetricTensor<T>,
+    /// The bond, with direction `In`, and then the right legs. Each sector is upper trapezoidal.
+    pub r: SymmetricTensor<T>,
+}
+
+/// The thin QR decomposition between two groups of legs. The bond has its states in the order of their charges.
+pub fn qr_sym<T: LinalgScalar>(
+    t: &SymmetricTensor<T>,
+    left_labels: &[&str],
+    right_labels: &[&str],
+    new_bond_label: &str,
+) -> Result<SymQr<T>, TnError> {
+    gate_fermionic(t.indices(), "qr_sym on fermionic symmetries requires Koszul signs (M21)")?;
+    let split = split_legs(t.indices(), left_labels, right_labels)?;
+    let sectors = assemble_sectors(t, &split)?;
+    let mut bond_charges = Vec::new();
+    let (mut q_blocks, mut r_blocks) = (Vec::new(), Vec::new());
+    for sector in &sectors {
+        let factors = qr(&sector.matrix)?;
+        let k = factors.q.shape()[1];
+        for _ in 0..k {
+            bond_charges.push(sector.charge);
+        }
+        push_left_blocks(sector, &factors.q, k, &mut q_blocks)?;
+        push_right_blocks(sector, &factors.r, k, &mut r_blocks)?;
+    }
+    let (q, r) = join_factors(split, q_blocks, r_blocks, &bond_charges, new_bond_label)?;
+    Ok(SymQr { q, r })
+}
+
+#[cfg(test)]
+mod tests;

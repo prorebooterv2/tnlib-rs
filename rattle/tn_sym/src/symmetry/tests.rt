@@ -1,0 +1,105 @@
+//! The Rust crate's tests.
+
+use super::*;
+
+#[test]
+fn u1_ops() {
+    let s = Symmetry::U1;
+    assert_eq!(s.fuse(2, 3), 5);
+    assert_eq!(s.dual(2), -2);
+    assert_eq!(s.identity(), 0);
+    assert_eq!(s.canonicalize(-7), -7);
+    assert_eq!(s.n_values(), None);
+}
+
+#[test]
+fn zn_ops_and_negative_wraparound() {
+    let s = Symmetry::Zn(3);
+    assert_eq!(s.fuse(2, 2), 1);
+    assert_eq!(s.dual(1), 2);
+    assert_eq!(s.dual(0), 0);
+    assert_eq!(s.canonicalize(-1), 2);
+    assert_eq!(s.canonicalize(5), 2);
+    assert_eq!(s.n_values(), Some(3));
+}
+
+#[test]
+fn fermion_parity_ops() {
+    let s = Symmetry::FermionParity;
+    assert_eq!(s.fuse(1, 1), 0);
+    assert_eq!(s.dual(1), 1);
+    assert_eq!(s.canonicalize(-3), 1);
+    assert!(s.is_fermionic());
+    assert_eq!(s.parity(1), 1);
+    assert_eq!(s.parity(0), 0);
+    assert_eq!(s.exchange_sign(1, 1), -1);
+    assert_eq!(s.exchange_sign(0, 1), 1);
+}
+
+#[test]
+fn fermionic_u1_ops() {
+    let s = Symmetry::FermionicU1;
+    assert_eq!(s.fuse(2, -3), -1);
+    assert_eq!(s.dual(4), -4);
+    assert!(s.is_fermionic());
+    assert_eq!(s.parity(-3), 1);
+    assert_eq!(s.parity(2), 0);
+    assert_eq!(s.exchange_sign(-1, 3), -1);
+    assert_eq!(s.twist_phase(3), -1.0);
+    assert_eq!(s.twist_phase(2), 1.0);
+}
+
+#[test]
+fn product_packing_matches_tenax_scheme() {
+    assert_eq!(Symmetry::product_encode(1, 3), (3 << 16) | 1);
+    assert_eq!(Symmetry::product_decode((3 << 16) | 1), (1, 3));
+    for (a, b) in [(-1, 5), (7, -2), (-32768, 32767), (0, 0)] {
+        assert_eq!(Symmetry::product_decode(Symmetry::product_encode(a, b)), (a, b));
+    }
+}
+
+#[test]
+fn product_ops_componentwise() {
+    let s = Symmetry::product(Symmetry::FermionParity, Symmetry::U1).unwrap();
+    let x = Symmetry::product_encode(1, 3);
+    let y = Symmetry::product_encode(1, -1);
+    assert_eq!(s.fuse(x, y), Symmetry::product_encode(0, 2));
+    assert_eq!(s.dual(x), Symmetry::product_encode(1, -3));
+    assert_eq!(s.identity(), Symmetry::product_encode(0, 0));
+    assert_eq!(s.n_values(), None);
+    assert!(s.is_fermionic());
+    assert_eq!(s.parity(x), 1);
+    assert!(Symmetry::product(s.clone(), Symmetry::U1).is_err());
+}
+
+#[test]
+fn net_charge_is_not_naive_flow_sum() {
+    let s = Symmetry::Zn(3);
+    let net = s.net_charge(&[(1, Flow::In), (2, Flow::Out)]);
+    assert_eq!(net, 2);
+    assert!(!s.is_conserved(&[(1, Flow::In), (2, Flow::Out)], None));
+    assert!(s.is_conserved(&[(1, Flow::In), (1, Flow::Out)], None));
+
+    let p = Symmetry::product(Symmetry::Zn(2), Symmetry::U1).unwrap();
+    let q = Symmetry::product_encode(1, 4);
+    assert!(p.is_conserved(&[(q, Flow::In), (q, Flow::Out)], None));
+
+    let z = Symmetry::Zn(3);
+    assert_eq!(z.net_charge(&[(1, Flow::Out)]), 2);
+}
+
+#[test]
+fn flow_charge_involution_on_canonical() {
+    for s in [
+        Symmetry::U1,
+        Symmetry::Zn(4),
+        Symmetry::FermionParity,
+        Symmetry::product(Symmetry::Zn(2), Symmetry::U1).unwrap(),
+    ] {
+        for q in [-3i64, 0, 1, 2] {
+            let c = s.canonicalize(q);
+            assert_eq!(s.canonicalize(s.flow_charge(Flow::Out, s.flow_charge(Flow::Out, c))), c);
+            assert_eq!(s.flow_charge(Flow::In, c), c);
+        }
+    }
+}

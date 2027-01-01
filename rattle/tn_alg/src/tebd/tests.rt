@@ -1,0 +1,107 @@
+//! The Rust crate's tests, with their tolerances, and one of our own.
+
+use super::*;
+use crate::ops::{id2, kron, sm, sp, sz};
+use crate::testing::heisenberg;
+use num_complex::Complex64;
+
+fn heisenberg_bond() -> Tensor<f64> {
+    let mut h = kron(&sz(), &sz()).unwrap();
+    h = &h + &kron(&sp(), &sm()).unwrap().scale(0.5);
+    &h + &kron(&sm(), &sp()).unwrap().scale(0.5)
+}
+
+#[test]
+fn two_site_gate_matches_power_series() {
+    let h = heisenberg_bond();
+    let tau = -0.07;
+    let g = two_site_gate(&h, tau).unwrap().reshape(&[4, 4]).unwrap();
+    let mut series = Tensor::<f64>::zeros(&[4, 4]);
+    for i in 0..4 {
+        series.set(&[i, i], 1.0).unwrap();
+    }
+    let mut term = series.clone();
+    for n in 1..20 {
+        term = matmul(&term, &h.scale(tau / n as f64)).unwrap();
+        series = &series + &term;
+    }
+    assert!((&g - &series).norm() < 1e-13);
+}
+
+#[test]
+fn imaginary_time_tebd_reaches_heisenberg_ground() {
+    let l = 8;
+    let mpo = heisenberg(l);
+    let hd = mpo.to_dense().unwrap();
+    let e0 = eigh(&hd).unwrap().values.get(&[0]).unwrap();
+
+    let bond_h: Vec<Tensor<f64>> = (0..l - 1).map(|_| heisenberg_bond()).collect();
+    let neel: Vec<usize> = (0..l).map(|i| i % 2).collect();
+    let mut psi = Mps::<f64>::product_state(2, &neel).unwrap();
+    let cfg = TebdConfig { max_bond_dim: 16, svd_trunc_err: None };
+    for (dt, steps) in [(0.1, 100), (0.05, 100), (0.02, 150), (0.01, 200)] {
+        psi = Tebd::evolve(&psi, &bond_h, -dt, steps, &cfg).unwrap();
+    }
+    let e = mpo.expectation(&psi).unwrap();
+    let bias = (e - e0).abs();
+    println!("TEBD L=8: e = {e:.10}, ED = {e0:.10}, bias = {bias:.2e}");
+    assert!(bias < 1e-3, "Trotter bias {bias:.2e} exceeds 1e-3");
+    assert!(e >= e0 - 1e-12, "TEBD energy must stay variational");
+}
+
+fn pauli_x() -> Tensor<f64> {
+    Tensor::from_vec(vec![0.0, 1.0, 1.0, 0.0], &[2, 2]).unwrap()
+}
+
+fn pauli_z() -> Tensor<f64> {
+    Tensor::from_vec(vec![1.0, 0.0, 0.0, -1.0], &[2, 2]).unwrap()
+}
+
+/// H = −Σ σˣσˣ − g Σ σᶻ. At g = 1, its energy per site is −4/π.
+fn tfim_bond(g: f64) -> Tensor<f64> {
+    let xx = kron(&pauli_x(), &pauli_x()).unwrap().scale(-1.0);
+    let zi = kron(&pauli_z(), &id2()).unwrap().scale(-g / 2.0);
+    let iz = kron(&id2(), &pauli_z()).unwrap().scale(-g / 2.0);
+    &(&xx + &zi) + &iz
+}
+
+#[test]
+fn itebd_critical_tfim_energy_matches_minus_4_over_pi() {
+    let h = tfim_bond(1.0);
+    let st0 = ITebdState::<f64>::product(2, [0, 0]).unwrap();
+    let schedule = [(0.1, 500), (0.05, 200), (0.02, 250), (0.01, 300), (0.005, 400)];
+    let st = ITebd::evolve(&st0, &h, &schedule, 16).unwrap();
+    let e = st.energy_per_site(&h).unwrap();
+    let exact = -4.0 / std::f64::consts::PI;
+    let errv = (e - exact).abs();
+    println!("iTEBD TFIM g=1: e/site = {e:.8}, exact = {exact:.8}, err = {errv:.2e}");
+    assert!(errv < 5e-4, "iTEBD error {errv:.2e} exceeds 5e-4");
+    // At the critical point, the bonds have many singular values.
+    assert!(st.lambdas[0].len() >= 8);
+}
+
+/// Forward and back in real time, on a chain whose bonds can hold any state.
+#[test]
+fn real_time_steps_can_be_undone() {
+    let l = 5;
+    let h: Vec<Tensor<Complex64>> = vec![crate::testing::complex(&heisenberg_bond()); l - 1];
+    let mut psi0 = Mps::<Complex64>::random(l, 2, 4, 3).unwrap();
+    psi0.normalize().unwrap();
+    let there = Tebd::evolve(&psi0, &h, Complex64::new(0.0, -0.1), 1, &TebdConfig::default()).unwrap();
+    // The inverse of a step has the gates in the other order, so it is taken from the state vector.
+    let mut v = there.to_dense().unwrap().reshape(&[32, 1]).unwrap();
+    let back = two_site_gate(&h[0], Complex64::new(0.0, 0.1)).unwrap().reshape(&[4, 4]).unwrap();
+    for k in (0..l - 1).rev() {
+        let x = v.reshape(&[1 << k, 4, 1 << (l - k - 2)]).unwrap();
+        v = tensordot(&x, &back, &[1], &[1]).unwrap().permute(&[0, 2, 1]).unwrap().contiguous();
+    }
+    let overlap = tensordot(&psi0.to_dense().unwrap().conj(), &v.reshape(&[32]).unwrap(), &[0], &[0]).unwrap();
+    assert!((only(&overlap) - Complex64::new(1.0, 0.0)).norm() < 1e-12);
+}
+
+#[test]
+fn two_site_gate_refuses_other_shapes() {
+    for shape in [&[][..], &[4], &[4, 3], &[4, 2], &[3, 3], &[2, 2, 2, 2]] {
+        assert!(two_site_gate(&Tensor::<f64>::ones(shape), -0.1).is_err(), "{shape:?}");
+    }
+}

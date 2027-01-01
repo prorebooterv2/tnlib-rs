@@ -1,0 +1,89 @@
+//! The Rust crate's tests, with their tolerances, and some of our own.
+
+use super::*;
+use crate::dmrg::Dmrg;
+use crate::mpo::AutoMpo;
+use crate::mps::Mps;
+use crate::ops::sx;
+use crate::testing::{dense_hamiltonian, heisenberg, heisenberg_terms};
+use num_complex::Complex64;
+use tn_linalg::eigh;
+
+#[test]
+fn symmetrize_mpo_roundtrips_and_rejects_nonconserving() {
+    let mpo = heisenberg(4);
+    let sym = symmetrize_mpo(&mpo, &[1, -1], 1e-12).unwrap();
+    for (k, s) in sym.iter().enumerate() {
+        assert!((&s.todense() - mpo.site(k)).norm() < 1e-12, "site {k}");
+    }
+    // Sx changes the charge.
+    let mut bad = AutoMpo::<f64>::new(3, 2);
+    bad.add_term(1.0, &[(0, &sx())]).unwrap();
+    assert!(symmetrize_mpo(&bad.build().unwrap(), &[1, -1], 1e-12).is_err());
+}
+
+#[test]
+fn neel_product_state_is_sz_zero() {
+    let basis: Vec<usize> = (0..6).map(|i| i % 2).collect();
+    let psi = SymMps::<f64>::product_state(&[1, -1], &basis).unwrap();
+    assert_eq!(psi.total_charge(), 0);
+}
+
+#[test]
+fn symmetric_dmrg_l8_matches_dense_dmrg_and_conserves() {
+    let l = 8;
+    let mpo = heisenberg(l);
+    let sym_mpo = symmetrize_mpo(&mpo, &[1, -1], 1e-12).unwrap();
+    let basis: Vec<usize> = (0..l).map(|i| i % 2).collect();
+    let psi0 = SymMps::<f64>::product_state(&[1, -1], &basis).unwrap();
+    let cfg = DmrgConfig { max_bond_dim: 16, num_sweeps: 14, ..Default::default() };
+    let (e_sym, psi) = SymDmrg::run(&sym_mpo, &psi0, &cfg).unwrap();
+
+    // The same problem without symmetry.
+    let dense_psi0 = Mps::<f64>::random(l, 2, 16, 7).unwrap();
+    let dense = Dmrg::run(&mpo, &dense_psi0, &cfg).unwrap();
+    assert!((e_sym - dense.energy).abs() < 1e-8, "sym {e_sym} vs dense {}", dense.energy);
+    // The charge is conserved, and the bonds have several sectors.
+    assert_eq!(psi.total_charge(), 0);
+    let mid = &psi.sites[l / 2];
+    assert!(mid.indices()[0].n_sectors() > 1, "expected multi-sector bond, got {:?}", mid.indices()[0].sectors());
+}
+
+#[test]
+fn finds_the_lowest_energy_of_every_charge() {
+    let l = 6;
+    let h = dense_hamiltonian(l, &heisenberg_terms(l));
+    let sym_mpo = symmetrize_mpo(&heisenberg(l), &[1, -1], 1e-12).unwrap();
+    for n_down in 0..l + 1 {
+        let states: Vec<usize> = (0..1usize << l).filter(|s| s.count_ones() as usize == n_down).collect();
+        let mut part = Tensor::<f64>::zeros(&[states.len(), states.len()]);
+        for (i, &a) in states.iter().enumerate() {
+            for (j, &b) in states.iter().enumerate() {
+                part.set(&[i, j], h.get(&[a, b]).unwrap()).unwrap();
+            }
+        }
+        let exact = eigh(&part).unwrap().values.get(&[0]).unwrap();
+        // The spins that point down are spread out.
+        let basis: Vec<usize> = (0..l).map(|i| (i + 1) * n_down / l - i * n_down / l).collect();
+        let psi0 = SymMps::<f64>::product_state(&[1, -1], &basis).unwrap();
+        let cfg = DmrgConfig { max_bond_dim: 8, num_sweeps: 14, ..Default::default() };
+        let (e, psi) = SymDmrg::run(&sym_mpo, &psi0, &cfg).unwrap();
+        assert!((e - exact).abs() < 1e-8, "{n_down} down: {e} vs {exact}");
+        assert_eq!(psi.total_charge(), l as i64 - 2 * n_down as i64);
+    }
+}
+
+#[test]
+fn scale_bond_matches_the_dense_tensor() {
+    let legs = vec![
+        leg(&[1, 0, 1, 2, 0], Flow::In, "a").unwrap(),
+        leg(&[0, 1], Flow::In, "b").unwrap(),
+        leg(&[2, 1, 1, 0, 3, 2], Flow::Out, "c").unwrap(),
+    ];
+    let t = SymmetricTensor::<Complex64>::rand_normal(legs, 3).unwrap();
+    let weights = [0.5, 2.0, 3.0, -1.0, 7.0, 0.25];
+    for axis in [0, 2] {
+        let scaled = scale_bond(&t, axis, &weights).unwrap().todense();
+        assert_eq!((&scaled - &scale_axis(&t.todense(), axis, &weights)).norm(), 0.0);
+    }
+}

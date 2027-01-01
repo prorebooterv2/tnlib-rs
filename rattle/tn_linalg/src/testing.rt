@@ -1,0 +1,158 @@
+//! Matrices for the tests of each decomposition, and measures of its errors, for every type of number.
+
+use crate::qr;
+use crate::scalar::{LinalgReal, LinalgScalar};
+use tn_core::random::RandomScalar;
+use tn_core::scalar::{RealScalar, Scalar};
+use tn_core::{Tensor, matmul};
+
+/// `divide` splits what has more than 16 columns.
+pub const SHAPES: [(usize, usize); 19] = [
+    (1, 1),
+    (1, 9),
+    (9, 1),
+    (2, 2),
+    (2, 3),
+    (5, 4),
+    (16, 16),
+    (17, 17),
+    (28, 28),
+    (29, 29),
+    (30, 57),
+    (58, 58),
+    (64, 40),
+    (65, 65),
+    (33, 100),
+    (100, 101),
+    (200, 110),
+    (200, 150),
+    (257, 257),
+];
+
+/// Reflections, rotations and deflation each make errors of a few units of rounding, relative to the matrix's norm, and
+/// these add up about like a random walk over the larger size. So the bound grows as its root.
+pub fn bound<T: LinalgScalar>(m: usize, n: usize) -> f64 {
+    32.0 * T::Part::epsilon() * (m.max(n) as f64).sqrt()
+}
+
+pub fn number<T: LinalgScalar>(re: f64, im: f64) -> T {
+    T::from_parts(T::Part::from_f64(re), T::Part::from_f64(im))
+}
+
+/// The size of a number, without overflow.
+fn size<T: LinalgScalar>(x: T) -> f64 {
+    let (re, im) = x.into_parts();
+    re.to_f64().hypot(im.to_f64())
+}
+
+pub fn matrix<T: LinalgScalar>(m: usize, n: usize, f: impl Fn(usize, usize) -> T) -> Tensor<T> {
+    let mut data = Vec::new();
+    for i in 0..m {
+        for j in 0..n {
+            data.push(f(i, j));
+        }
+    }
+    Tensor::from_vec(data, &[m, n]).unwrap()
+}
+
+/// The matrix with these factors. The middle one is diagonal.
+pub fn product<T: LinalgScalar>(u: &Tensor<T>, values: &[f64], vh: &Tensor<T>) -> Tensor<T> {
+    let r = values.len();
+    let mut scaled = u.contiguous_slice().unwrap().to_vec();
+    for i in 0..scaled.len() {
+        scaled[i] = scaled[i] * number(values[i % r], 0.0);
+    }
+    matmul(&Tensor::from_vec(scaled, u.shape()).unwrap(), vh).unwrap()
+}
+
+/// With these singular values. The factors are those of random matrices.
+pub fn with_values<T: LinalgScalar + RandomScalar>(m: usize, n: usize, values: &[f64], seed: u64) -> Tensor<T> {
+    let r = m.min(n);
+    let u = qr(&Tensor::<T>::rand_normal(&[m, r], seed)).unwrap().q;
+    let v = qr(&Tensor::<T>::rand_normal(&[n, r], seed + 1)).unwrap().q;
+    product(&u, values, &adjoint(&v))
+}
+
+pub fn adjoint<T: LinalgScalar>(a: &Tensor<T>) -> Tensor<T> {
+    a.conj().t().contiguous()
+}
+
+pub fn norm<T: LinalgScalar>(a: &Tensor<T>) -> f64 {
+    let largest = a.iter_logical().fold(0.0f64, |most, x| most.max(size(x)));
+    if largest == 0.0 {
+        return 0.0;
+    }
+    let mut sum = 0.0;
+    for x in a.iter_logical() {
+        sum += (size(x) / largest) * (size(x) / largest);
+    }
+    largest * sum.sqrt()
+}
+
+/// How far `found` is from `a`, relative to `a`.
+pub fn error<T: LinalgScalar>(a: &Tensor<T>, found: &Tensor<T>) -> f64 {
+    let (gap, whole) = (norm(&(found - a)), norm(a));
+    if whole == 0.0 { gap } else { gap / whole }
+}
+
+/// The largest number in `rows rowsᴴ - 1`.
+pub fn deviation<T: LinalgScalar>(rows: &Tensor<T>) -> f64 {
+    let count = rows.shape()[0];
+    let gram = matmul(rows, &adjoint(rows)).unwrap();
+    let mut worst = 0.0f64;
+    for i in 0..count {
+        for j in 0..count {
+            let want = number(if i == j { 1.0 } else { 0.0 }, 0.0);
+            worst = worst.max(size(gram.get(&[i, j]).unwrap() - want));
+        }
+    }
+    worst
+}
+
+pub fn list<R: RealScalar>(values: &Tensor<R>) -> Vec<f64> {
+    values.iter_logical().map(|x| x.to_f64()).collect()
+}
+
+/// Names of matrices with known singular values, and those values. The steepest one is past the range of `f32`.
+pub fn known_values(r: usize, is_single: bool) -> Vec<(&'static str, Vec<f64>)> {
+    let position = |i: usize| i as f64 / r as f64;
+    let steep = if is_single { -30.0 } else { -250.0 };
+    let near = if is_single { 1e-6 } else { 1e-14 };
+    vec![
+        ("graded", (0..r).map(|i| 10f64.powf(-20.0 * position(i))).collect()),
+        ("steeply graded", (0..r).map(|i| 10f64.powf(steep * position(i))).collect()),
+        ("half rank", (0..r).map(|i| if 2 * i < r { 1.0 + position(i) } else { 0.0 }).collect()),
+        ("rank one", (0..r).map(|i| if i == 0 { 3.0 } else { 0.0 }).collect()),
+        ("all equal", vec![2.0; r]),
+        ("four clusters", (0..r).map(|i| (1 + i % 4) as f64).collect()),
+        ("near clusters", (0..r).map(|i| (1 + i % 3) as f64 + near * position(i)).collect()),
+    ]
+}
+
+/// Other names and matrices.
+pub fn special<T: LinalgScalar + RandomScalar>(m: usize, n: usize) -> Vec<(&'static str, Tensor<T>)> {
+    let numbers = Tensor::<T>::rand_normal(&[m, n], 9);
+    let shrink = |exponent: f64| -> Tensor<T> {
+        matrix(m, n, |i, j| {
+            let step = 2f64.powf(exponent * (i + j) as f64 / (m + n) as f64);
+            numbers.get(&[i, j]).unwrap() * number(step, 0.0)
+        })
+    };
+    let steep = if T::Part::epsilon() > 1e-10 { 60.0 } else { 400.0 };
+    vec![
+        ("random", Tensor::rand_normal(&[m, n], 7)),
+        ("zero", Tensor::zeros(&[m, n])),
+        ("ones", Tensor::ones(&[m, n])),
+        ("identity", matrix(m, n, |i, j| number(if i == j { 1.0 } else { 0.0 }, 0.0))),
+        ("phases", matrix(m, n, |i, j| if i == j { number(0.0, 1.0) } else { number(0.0, 0.0) })),
+        ("one number", matrix(m, n, |i, j| if i == m - 1 && j == n / 2 { number(-3.0, 4.0) } else { T::zero() })),
+        ("Hilbert", matrix(m, n, |i, j| number(1.0 / (i + j + 1) as f64, 0.0))),
+        ("second difference", matrix(m, n, |i, j| match i.abs_diff(j) {
+            0 => number(2.0, 0.0),
+            1 => number(-1.0, 0.0),
+            _ => number(0.0, 0.0),
+        })),
+        ("shrinking", shrink(-steep)),
+        ("growing", shrink(steep)),
+    ]
+}

@@ -1,0 +1,44 @@
+//! Symmetric tensors as vectors of the iterative solvers in `tn_linalg`.
+
+use crate::tensor::SymmetricTensor;
+use tn_linalg::{KrylovVector, LinalgScalar};
+
+impl<T: LinalgScalar> KrylovVector<T> for SymmetricTensor<T> {
+    fn dot(&self, other: &Self) -> T {
+        let mut sum = T::zero();
+        for (key, a) in self.blocks() {
+            if let Some(b) = other.block(key) {
+                sum = add_dot(sum, &a.contiguous(), &b.contiguous());
+            }
+        }
+        sum
+    }
+
+    fn norm(&self) -> f64 {
+        SymmetricTensor::norm(self)
+    }
+
+    fn scale(&self, s: T) -> Self {
+        SymmetricTensor::scale(self, s)
+    }
+
+    /// `self + alpha · other`. A block that only one tensor has counts as zeros in the other.
+    fn axpy(&self, alpha: T, other: &Self) -> Self {
+        self.zip_blocks(other, |a, b| KrylovVector::axpy(a, alpha, b), |b| b.scale(alpha))
+            .expect("Krylov vectors share one index structure")
+    }
+}
+
+/// Adds the inner product of two contiguous blocks to `sum`, one element after the other.
+fn add_dot<T: LinalgScalar>(sum: T, a: &tn_core::Tensor<T>, b: &tn_core::Tensor<T>) -> T {
+    let a = a.contiguous_slice().expect("contiguous() is canonical");
+    let b = b.contiguous_slice().expect("contiguous() is canonical");
+    let mut sum = sum;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        sum = sum + x.conj() * y;
+    }
+    sum
+}
+
+#[cfg(test)]
+mod tests;

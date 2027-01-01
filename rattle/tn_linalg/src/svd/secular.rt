@@ -1,0 +1,196 @@
+//! The singular values of a matrix that is diagonal but for its first row.
+//!
+//! With `z` in the first row and `0 = d[0] < d[1] < ..` on the diagonal, whose first place `z[0]` takes, they are the
+//! positive roots `s` of `1 + sum z[j]² / (d[j]² - s²)`. One is above each `d[j]`, and all but the last are below
+//! `d[j + 1]`. The iteration is the "middle way" of R.-C. Li's "Solving Secular Equations Stably and Efficiently"
+//! (LAPACK working note 89), kept inside a bracket that always shrinks. The first guess is that of LAPACK's `dlasd4`.
+//! COPYING.LAPACK has its license.
+
+use super::SvdError;
+use super::checked::sums;
+
+/// Steps for each root. About five are usual.
+const STEPS: usize = 200;
+
+/// The root `poles[pole] + offset`. The small `offset` has all its digits.
+pub struct Root {
+    pub pole: usize,
+    pub offset: f64,
+}
+
+/// The function's value at some point, without its 1, in two parts, and their slopes.
+struct Sums {
+    /// Over the poles up to the root, but for the last of all, so negative.
+    below: f64,
+    below_slope: f64,
+    above: f64,
+    above_slope: f64,
+}
+
+/// Root `i`, for at least two poles. `squares` has the squares of `z`, and `total` their sum.
+pub fn find_root(poles: &[f64], squares: &[f64], total: f64, i: usize) -> Result<Root, SvdError> {
+    find_root_within(STEPS, poles, squares, total, i)
+}
+
+fn find_root_within(
+    steps: usize,
+    poles: &[f64],
+    squares: &[f64],
+    total: f64,
+    i: usize,
+) -> Result<Root, SvdError> {
+    let is_last = i + 1 == poles.len();
+    // The two poles next to the root, or the last two.
+    let k = if is_last { i - 1 } else { i };
+    let (z0, z1) = (squares[k], squares[k + 1]);
+    let gap = (poles[k + 1] - poles[k]) * (poles[k + 1] + poles[k]);
+
+    // The unknown is x, the square of the root minus the square of the pole.
+    let (pole, mut low, mut high, guess);
+    if is_last {
+        pole = i;
+        let middle = total / 2.0;
+        let sums = evaluate(poles, squares, i, k, middle);
+        let f = 1.0 + sums.below + sums.above;
+        if f <= 0.0 {
+            low = middle;
+            high = total;
+        } else {
+            low = 0.0;
+            high = middle;
+        }
+        let c = f + z0 / (gap + middle) + z1 / middle;
+        guess = positive_root(c, z0 + z1 - c * gap, z1 * gap);
+    } else {
+        let middle = gap / 2.0;
+        let sums = evaluate(poles, squares, i, k, middle);
+        let f = 1.0 + sums.below + sums.above;
+        let c = f + (z0 - z1) / middle;
+        if f >= 0.0 {
+            pole = i;
+            low = 0.0;
+            high = middle;
+            let (a, b) = (c * gap + z0 + z1, z0 * gap);
+            let root = (a * a - 4.0 * b * c).abs().sqrt();
+            guess = if a > 0.0 { 2.0 * b / (a + root) } else { (a - root) / (2.0 * c) };
+        } else {
+            pole = i + 1;
+            low = -middle;
+            high = 0.0;
+            guess = -positive_root(c, c * gap - z0 - z1, z1 * gap);
+        }
+    }
+
+    let (at0, at1) = (
+        (poles[k] - poles[pole]) * (poles[k] + poles[pole]),
+        (poles[k + 1] - poles[pole]) * (poles[k + 1] + poles[pole]),
+    );
+    let mut x = if low < guess && guess < high { guess } else { inside(low, high) };
+    let mut last_size = f64::INFINITY;
+    for step in 0..steps {
+        let sums = evaluate(poles, squares, pole, k, x);
+        let f = 1.0 + sums.below + sums.above;
+        let slope = sums.below_slope + sums.above_slope;
+        let size = 1.0 + sums.below.abs() + sums.above.abs();
+        if f.abs() <= f64::EPSILON * (8.0 * size + x.abs() * slope) {
+            return Ok(Root { pole, offset: offset_of(poles[pole], x) });
+        }
+        if f < 0.0 {
+            low = x;
+        } else if f > 0.0 {
+            high = x;
+        } else {
+            // A NaN.
+            return Err(SvdError::NoConvergence);
+        }
+        if high - low <= 2.0 * f64::EPSILON * low.abs().max(high.abs()) {
+            return Ok(Root { pole, offset: offset_of(poles[pole], x) });
+        }
+
+        // Fit c + s / (at0 - x) + t / (at1 - x) to the value and both slopes, and go to its root.
+        let (d0, d1) = (at0 - x, at1 - x);
+        let c = f - d0 * sums.below_slope - d1 * sums.above_slope;
+        let a = (d0 + d1) * f - d0 * d1 * slope;
+        let b = d0 * d1 * f;
+        let root = (a * a - 4.0 * b * c).abs().sqrt();
+        let mut change = if is_last {
+            if a >= 0.0 { (a + root) / (2.0 * c) } else { 2.0 * b / (a - root) }
+        } else {
+            if a <= 0.0 { (a - root) / (2.0 * c) } else { 2.0 * b / (a + root) }
+        };
+        if !(f * change < 0.0) {
+            change = -f / slope;
+        }
+        let next = x + change;
+        let is_slow = step % 4 == 3 && f.abs() > last_size / 8.0;
+        x = if low < next && next < high && !is_slow { next } else { inside(low, high) };
+        if step % 4 == 3 {
+            last_size = f.abs();
+        }
+    }
+    Err(SvdError::NoConvergence)
+}
+
+/// The root above zero of `c x² - a x - b`, for `b > 0` and, if one exists, `c > 0`.
+fn positive_root(c: f64, a: f64, b: f64) -> f64 {
+    let root = (a * a + 4.0 * b * c).abs().sqrt();
+    if a < 0.0 { 2.0 * b / (root - a) } else { (a + root) / (2.0 * c) }
+}
+
+/// A point between the two, which halves the larger one's exponent if they differ much in size.
+fn inside(low: f64, high: f64) -> f64 {
+    let (near, far) = if low.abs() < high.abs() { (low, high) } else { (high, low) };
+    if near == 0.0 {
+        return far / 1024.0;
+    }
+    if far / near > 16.0 { far.signum() * (near.abs().sqrt() * far.abs().sqrt()) } else { near + (far - near) / 2.0 }
+}
+
+/// What to add to `pole` for its square to grow by `x`.
+fn offset_of(pole: f64, x: f64) -> f64 {
+    x / (pole + (pole * pole + x).sqrt())
+}
+
+/// The sums where the square is `poles[pole]² + x`. Poles up to `k` count as below.
+fn evaluate(poles: &[f64], squares: &[f64], pole: usize, k: usize, x: f64) -> Sums {
+    let offset = offset_of(poles[pole], x);
+    let (below, below_slope) = sums(&poles[..k + 1], &squares[..k + 1], poles[pole], offset);
+    let (above, above_slope) = sums(&poles[k + 1..], &squares[k + 1..], poles[pole], offset);
+    Sums { below, below_slope, above, above_slope }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_nan_is_an_error_and_not_a_hang() {
+        for i in 0..3 {
+            let found = find_root(&[0.0, 1.0, 2.0], &[0.5, f64::NAN, 0.5], 1.5, i);
+            assert!(matches!(found, Err(SvdError::NoConvergence)));
+        }
+    }
+
+    #[test]
+    fn too_few_steps_are_an_error() {
+        let (poles, squares) = ([0.0, 0.3, 0.7], [0.1, 0.2, 0.3]);
+        for i in 0..3 {
+            assert!(matches!(find_root_within(1, &poles, &squares, 0.6, i), Err(SvdError::NoConvergence)));
+            assert!(find_root(&poles, &squares, 0.6, i).is_ok());
+        }
+    }
+
+    #[test]
+    fn roots_are_between_the_poles() {
+        let (poles, squares) = ([0.0, 1e-8, 0.5, 0.5 + 1e-13, 1.0], [0.1, 1e-28, 0.2, 1e-20, 0.3]);
+        for i in 0..5 {
+            let root = find_root(&poles, &squares, 0.6 + 1e-20, i).unwrap();
+            let next = if i + 1 < 5 { poles[i + 1] } else { 2.0 };
+            if root.pole == i {
+                assert!(root.offset > 0.0 && root.offset < next - poles[i]);
+            } else {
+                assert!(root.pole == i + 1 && root.offset < 0.0 && root.offset > poles[i] - next);
+            }
+        }
+    }
+}

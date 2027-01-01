@@ -1,0 +1,179 @@
+//! The Rust crate's tests, with their tolerances, and some of our own. The one with χ = 32 is in `tests/alg_heavy`.
+
+use super::*;
+use crate::mpo::Mpo;
+use crate::testing::heisenberg;
+use num_complex::Complex32;
+use tn_linalg::qr;
+
+#[test]
+fn idmrg_heisenberg_energy_per_site_matches_bethe_ansatz() {
+    let w = bulk_w_heisenberg(1.0, 1.0, 0.0);
+    let cfg = IdmrgConfig { max_bond_dim: 8, max_sweeps: 300, ..Default::default() };
+    let res = Idmrg::run(&w, &cfg).unwrap();
+    let exact = 0.25 - std::f64::consts::LN_2;
+    let errv = (res.energy_per_site - exact).abs();
+    println!(
+        "iDMRG Heisenberg chi=8: e/site = {:.10}, exact = {exact:.10}, err = {errv:.2e}, sweeps = {}, converged = {}",
+        res.energy_per_site,
+        res.energies_per_step.len(),
+        res.converged
+    );
+    assert!(res.converged, "iDMRG did not converge");
+    // With so few states, the difference between the two bonds counts the most.
+    assert!(errv < 1e-3, "e/site error {errv:.2e} exceeds 1e-3");
+}
+
+/// The operators are diagonal, and the ground state is a product state with alternating spins. Its energy per site is the
+/// sum −J/(4(1+λ)).
+#[test]
+fn idmrg_exp_decay_zz_is_exact_and_exercises_gmres() {
+    let (j, lam) = (1.0, 0.5);
+    let w = bulk_w_exp_zz(j, lam);
+    let cfg = IdmrgConfig { max_bond_dim: 4, ..Default::default() };
+    let res = Idmrg::run(&w, &cfg).unwrap();
+    let exact = -j / (4.0 * (1.0 + lam));
+    let errv = (res.energy_per_site - exact).abs();
+    println!("iDMRG exp-ZZ: e/site = {:.12}, exact = {exact:.12}, err = {errv:.2e}", res.energy_per_site);
+    assert!(errv < 1e-8, "exp-ZZ error {errv:.2e} exceeds 1e-8");
+}
+
+/// H = Σ_{i<j} J·λ^{j−i−1}·Sz_i·Sz_j. State 1 leads to itself by λ, which needs GMRES.
+fn bulk_w_exp_zz(j: f64, lam: f64) -> Tensor<f64> {
+    let z = sz();
+    let mut w = Tensor::<f64>::zeros(&[3, 2, 2, 3]);
+    for i in 0..2 {
+        for k in 0..2 {
+            let zv = z.get(&[i, k]).unwrap();
+            let iv = if i == k { 1.0 } else { 0.0 };
+            w.set(&[0, i, k, 0], iv).unwrap();
+            w.set(&[1, i, k, 0], zv).unwrap();
+            w.set(&[1, i, k, 1], lam * iv).unwrap();
+            w.set(&[2, i, k, 1], j * zv).unwrap();
+            w.set(&[2, i, k, 2], iv).unwrap();
+        }
+    }
+    w
+}
+
+#[test]
+fn heisenberg_bulk_w_matches_finite_autompo() {
+    let w = bulk_w_heisenberg(1.0, 1.0, 0.0);
+    let (start, done) = detect_channels(&w).unwrap();
+    assert_eq!((start, done), (4, 0));
+
+    // A chain of 4 sites from the site of the infinite one.
+    let d = 2;
+    let dw = 5;
+    let mut first = Tensor::<f64>::zeros(&[1, d, d, dw]);
+    let mut last = Tensor::<f64>::zeros(&[dw, d, d, 1]);
+    for a in 0..dw {
+        for i in 0..d {
+            for k in 0..d {
+                first.set(&[0, i, k, a], w.get(&[start, i, k, a]).unwrap()).unwrap();
+                last.set(&[a, i, k, 0], w.get(&[a, i, k, done]).unwrap()).unwrap();
+            }
+        }
+    }
+    let bulk_mpo = Mpo::from_sites(vec![first, w.clone(), w.clone(), last]).unwrap();
+    let diff = &bulk_mpo.to_dense().unwrap() - &heisenberg(4).to_dense().unwrap();
+    assert!(diff.norm() < 1e-13);
+}
+
+#[test]
+fn exp_zz_bulk_has_self_loop_and_detects_channels() {
+    let w = bulk_w_exp_zz(1.0, 0.5);
+    assert_eq!(detect_channels(&w).unwrap(), (2, 0));
+    assert!(!is_zero(&block(&w, 1, 1)), "λ·I self-loop expected");
+}
+
+fn random_left_isometry<T: LinalgScalar + RandomScalar>(chi: usize, d: usize, seed: u64) -> Tensor<T> {
+    let m = Tensor::<T>::rand_normal(&[chi * d, chi], seed);
+    qr(&m).unwrap().q.reshape(&[chi, d, chi]).unwrap()
+}
+
+fn random_right_isometry<T: LinalgScalar + RandomScalar>(chi: usize, d: usize, seed: u64) -> Tensor<T> {
+    let m = Tensor::<T>::rand_normal(&[d * chi, chi], seed);
+    qr(&m).unwrap().q.t().contiguous().reshape(&[chi, d, chi]).unwrap()
+}
+
+/// One more site has to leave the environment as it is, except for the state whose matrix grows.
+fn assert_fixed_point<T: LinalgScalar + RandomScalar>(w: &Tensor<T>, chi: usize, seed: u64, tol: f64, bound: f64) {
+    let (start, done) = detect_channels(w).unwrap();
+    let a_l = random_left_isometry(chi, w.shape()[1], seed);
+    let l = solve_left_env(&a_l, w, tol).unwrap();
+    let l2 = absorb_left(&l, &a_l, w).unwrap();
+    let a_r = random_right_isometry(chi, w.shape()[1], seed + 1);
+    let r = solve_right_env(&a_r, w, tol).unwrap();
+    let r2 = absorb_right(&r, &a_r, w).unwrap();
+    for k in 0..w.shape()[0] {
+        let (mut dl, mut dr) = (0.0f64, 0.0f64);
+        for b in 0..chi {
+            for kk in 0..chi {
+                let at = [b, k, kk];
+                dl += crate::tools::size_sq(l2.get(&at).unwrap() - l.get(&at).unwrap());
+                dr += crate::tools::size_sq(r2.get(&at).unwrap() - r.get(&at).unwrap());
+            }
+        }
+        if k != done {
+            assert!(dl.sqrt() < bound, "left channel {k} residual {}", dl.sqrt());
+        }
+        if k != start {
+            assert!(dr.sqrt() < bound, "right channel {k} residual {}", dr.sqrt());
+        }
+    }
+}
+
+#[test]
+fn heisenberg_envs_satisfy_fixed_point_equations() {
+    assert_fixed_point(&bulk_w_heisenberg(1.0, 1.0, 0.0), 6, 11, 1e-12, 1e-10);
+}
+
+#[test]
+fn exp_zz_envs_satisfy_fixed_point_equations_via_gmres() {
+    assert_fixed_point(&bulk_w_exp_zz(1.0, 0.5), 5, 13, 1e-12, 1e-10);
+}
+
+fn convert<T: LinalgScalar>(t: &Tensor<f64>) -> Tensor<T> {
+    Tensor::from_vec(t.iter_logical().map(|x| number(x)).collect(), t.shape()).unwrap()
+}
+
+/// The space has χ² dimensions, and GMRES takes up to 30 steps, so for a small χ it exhausts the space.
+#[test]
+fn small_environments_are_found_in_every_type() {
+    for lam in [0.5, 0.9, -0.5] {
+        let w = bulk_w_exp_zz(1.0, lam);
+        for chi in 1..8 {
+            for seed in 0..20 {
+                assert_fixed_point::<f64>(&w, chi, seed, 1e-12, 1e-10);
+                assert_fixed_point::<f32>(&convert(&w), chi, seed, 1e-5, 1e-4);
+                assert_fixed_point::<Complex32>(&convert(&w), chi, seed, 1e-5, 1e-4);
+            }
+        }
+    }
+}
+
+/// The bonds can't grow here, so nothing else may wait for that. In Rust, the test stops after a minute if the run doesn't
+/// end. Here, the time limit for each test does that.
+#[test]
+fn idmrg_with_one_state_per_site_returns() {
+    // H = Σ (h + j 1·1)
+    let (h, j) = (0.3, 0.25);
+    let w = Tensor::from_vec(vec![1.0, 0.0, 0.0, 1.0, 0.0, 0.0, h, j, 1.0], &[3, 1, 1, 3]).unwrap();
+    let found = Idmrg::run(&w, &IdmrgConfig::default()).unwrap();
+    assert!(found.converged && found.s_center.len() == 1);
+    let e = found.energy_per_site;
+    assert!((e - (h + j)).abs() < 1e-12, "e = {e}");
+}
+
+#[test]
+fn bulk_tensors_of_other_ranks_are_an_error() {
+    for shape in [&[][..], &[3], &[3, 2], &[3, 2, 2], &[3, 2, 2, 3, 1]] {
+        let w = Tensor::<f64>::ones(shape);
+        assert!(detect_channels(&w).is_err(), "{shape:?}");
+        assert!(Idmrg::run(&w, &IdmrgConfig::default()).is_err(), "{shape:?}");
+        let a = Tensor::<f64>::ones(&[1, 2, 1]);
+        assert!(solve_left_env(&a, &w, 1e-12).is_err(), "{shape:?}");
+        assert!(solve_right_env(&a, &w, 1e-12).is_err(), "{shape:?}");
+    }
+}

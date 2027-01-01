@@ -1,0 +1,83 @@
+//! Hamiltonians and sites of lattices that several tests use.
+
+use crate::mpo::{AutoMpo, Mpo};
+use crate::ops::{id2, kron, sm, sp, sz};
+use num_complex::Complex64;
+use tn_core::{Tensor, tensordot};
+use tn_linalg::{eigh, qr};
+
+/// A sum of products of operators, each with its number and the operators' sites.
+pub type Terms = Vec<(f64, Vec<(usize, Tensor<f64>)>)>;
+
+/// The spin chain S·S, with open ends.
+pub fn heisenberg_terms(l: usize) -> Terms {
+    let mut terms = Vec::new();
+    for i in 0..l - 1 {
+        terms.push((1.0, vec![(i, sz()), (i + 1, sz())]));
+        terms.push((0.5, vec![(i, sp()), (i + 1, sm())]));
+        terms.push((0.5, vec![(i, sm()), (i + 1, sp())]));
+    }
+    terms
+}
+
+pub fn heisenberg(l: usize) -> Mpo<f64> {
+    let mut sum = AutoMpo::<f64>::new(l, 2);
+    for (c, ops) in &heisenberg_terms(l) {
+        sum.add_term(*c, &[(ops[0].0, &ops[0].1), (ops[1].0, &ops[1].1)]).unwrap();
+    }
+    sum.build().unwrap()
+}
+
+/// The matrix of such a sum on `l` spins, from Kronecker products.
+pub fn dense_hamiltonian(l: usize, terms: &Terms) -> Tensor<f64> {
+    let mut h = Tensor::<f64>::zeros(&[1 << l, 1 << l]);
+    for (c, ops) in terms {
+        let mut m = Tensor::from_vec(vec![*c], &[1, 1]).unwrap();
+        for site in 0..l {
+            let op = match ops.iter().find(|entry| entry.0 == site) {
+                Some(entry) => entry.1.clone(),
+                None => id2(),
+            };
+            m = kron(&m, &op).unwrap();
+        }
+        h = &h + &m;
+    }
+    h
+}
+
+/// The lowest energy of the spin chain.
+pub fn heisenberg_ground(l: usize) -> f64 {
+    let h = dense_hamiltonian(l, &heisenberg_terms(l));
+    eigh(&h).unwrap().values.get(&[0]).unwrap()
+}
+
+pub fn complex(t: &Tensor<f64>) -> Tensor<Complex64> {
+    let data: Vec<Complex64> = t.iter_logical().map(|v| Complex64::new(v, 0.0)).collect();
+    Tensor::from_vec(data, t.shape()).unwrap()
+}
+
+/// A site (u, d, l, r) of a lattice with random unitary matrices on its bonds, which cancel between two sites.
+pub fn in_other_bases(site: &Tensor<f64>, seed: u64) -> Tensor<Complex64> {
+    let unitary = |n: usize, seed: u64| qr(&Tensor::<Complex64>::rand_normal(&[n, n], seed)).unwrap().q;
+    let vertical = unitary(site.shape()[0], seed);
+    let horizontal = unitary(site.shape()[2], seed + 100);
+    let mut t = complex(site);
+    // Each product takes the first leg away, and puts the new one at the end.
+    for u in [&vertical, &vertical.conj(), &horizontal, &horizontal.conj()] {
+        t = tensordot(&t, u, &[0], &[1]).unwrap();
+    }
+    t.contiguous()
+}
+
+/// The Ising model's site with a factor σ, which gives the magnetization.
+pub fn ising_magnetization_tensor(beta: f64) -> Tensor<f64> {
+    // The square root of [[e^β, e^-β], [e^-β, e^β]], from its eigenvalues 2 cosh β and 2 sinh β.
+    let (a, b) = ((2.0 * beta.cosh()).sqrt(), (2.0 * beta.sinh()).sqrt());
+    let root = [[(a + b) / 2.0, (a - b) / 2.0], [(a - b) / 2.0, (a + b) / 2.0]];
+    let mut data = Vec::new();
+    for i in 0..16usize {
+        let part = |s: usize| root[i >> 3 & 1][s] * root[i >> 2 & 1][s] * root[i >> 1 & 1][s] * root[i & 1][s];
+        data.push(part(0) - part(1));
+    }
+    Tensor::from_vec(data, &[2, 2, 2, 2]).unwrap()
+}

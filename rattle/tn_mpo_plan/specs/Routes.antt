@@ -1,0 +1,113 @@
+-- How the plan is made. Only the contracts of private functions use this, so it isn't part of what the crate promises.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.tn_mpo_plan.specs.Promise use crossing
+from Rattle.tn_mpo_plan.types use First, Identity, Route, Second, Span, Step, Term
+from native.Bool use ltb
+from native.List use get_or, length
+from std.Bool use cond
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+-- The terms on two sites, with their numbers.
+abbrev pub pairs : (index : ℕ) → List Span → List Term
+pairs _ [] = []
+pairs index (span ∷ rest) =
+    cond (ltb span.first span.last) [ record { index = index; span = span } ] []
+    ++ pairs (suc index) rest
+
+-- The terms on one site. They need no channel.
+abbrev pub singles : (index : ℕ) → List Span → List Route
+singles _ [] = []
+singles index (span ∷ rest) =
+    cond (ltb span.first span.last) [] [ record { index = index; span = span; channel = 0 } ]
+    ++ singles (suc index) rest
+
+abbrev pub term_of : Route → Term
+term_of route = record { index = route.index; span = route.span }
+
+abbrev pub spans_of : List Route → List Span
+spans_of [] = []
+spans_of (route ∷ rest) = route.span ∷ spans_of rest
+
+abbrev pub Each {ℓ} : {A : Type ℓ} → (A → Type 0) → List A → Type 0
+Each _ [] = Unit
+Each P (x ∷ rest) = P x × Each P rest
+
+abbrev pub Rising : List Term → Type 0
+Rising [] = Unit
+Rising (term ∷ rest) = Each (λ later. term.span.first ≤ later.span.first) rest × Rising rest
+
+-- Two terms on one channel don't overlap, though one may end where the other starts.
+abbrev pub Apart : Route → Route → Type 0
+Apart one other =
+    one.channel ≡ other.channel
+    → (one.span.last ≤ other.span.first) ⊎ (other.span.last ≤ one.span.first)
+
+abbrev pub AllApart : List Route → Type 0
+AllApart [] = Unit
+AllApart (route ∷ rest) = Each (Apart route) rest × AllApart rest
+
+abbrev pub IsPair : Term → Type 0
+IsPair term = term.span.first < term.span.last
+
+abbrev pub IsBelow : (channels : ℕ) → Route → Type 0
+IsBelow channels route = route.channel < channels
+
+-- 1 if a channel that is free from `ending` on is still in use after the site.
+abbrev pub used : (site ending : ℕ) → ℕ
+used site ending = cond (ltb site ending) 1 0
+
+abbrev pub in_use : (site : ℕ) → List ℕ → ℕ
+in_use _ [] = 0
+in_use site (ending ∷ rest) = used site ending + in_use site rest
+
+-- What holds after some terms, in the order of their first sites. `free` has the site from which each channel is free.
+pub record Assigned (routes : List Route) (free : List ℕ) : Type 0 where
+  pub apart : AllApart routes
+  pub below : Each (IsBelow (length free)) routes
+  pub over : Each (λ route. route.span.last ≤ get_or free route.channel 0) routes
+  pub held : (site : ℕ)
+      → Each (λ route. route.span.first ≤ site) routes
+      → crossing site (spans_of routes) ≡ in_use site free
+  pub most : (site : ℕ) → crossing site (spans_of routes) ≤ length free
+  pub least : (length free ≡ 0) ⊎ ((site : ℕ) × (length free ≤ crossing site (spans_of routes)))
+
+-- A channel's identities, at the sites between a term's two.
+abbrev pub passes : (state count site : ℕ) → List Step
+passes _ zero _ = []
+passes state (suc count) site =
+    record { site = site; left = state; right = state; op = Identity }
+    ∷ passes state count (suc site)
+
+-- State 0 says that no term has started, and `final` that one is over. The channels are between them.
+abbrev pub steps_of : (final : ℕ) → Route → List Step
+steps_of final route =
+    cond (ltb route.span.first route.span.last)
+      (record {
+        site = route.span.first;
+        left = 0;
+        right = suc route.channel;
+        op = First route.index;
+      }
+          ∷ passes (suc route.channel) (route.span.last - suc route.span.first)
+              (suc route.span.first)
+        ++ (record {
+          site = route.span.last;
+          left = suc route.channel;
+          right = final;
+          op = Second route.index;
+        }
+            ∷ []))
+      [ record { site = route.span.first; left = 0; right = final; op = First route.index } ]
+
+abbrev pub all_steps_of : (final : ℕ) → List Route → List Step
+all_steps_of _ [] = []
+all_steps_of final (route ∷ rest) = steps_of final route ++ all_steps_of final rest
+
+abbrev pub idle : (final count site : ℕ) → List Step
+idle _ zero _ = []
+idle final (suc count) site =
+    record { site = site; left = 0; right = 0; op = Identity }
+    ∷ record { site = site; left = final; right = final; op = Identity }
+    ∷ idle final count (suc site)

@@ -1,0 +1,126 @@
+use super::*;
+use crate::testing::*;
+use num_complex::{Complex32, Complex64};
+use tn_core::random::RandomScalar;
+use tn_core::scalar::RealScalar;
+use tn_core::{Tensor, matmul};
+
+const SIZES: [usize; 10] = [1, 2, 3, 8, 17, 33, 64, 65, 130, 257];
+
+fn check<T: LinalgScalar>(name: &str, a: &Tensor<T>) -> Vec<T> {
+    let n = a.shape()[0];
+    let Ok(Factors { values, vectors }) = decompose(n, a.contiguous_slice().unwrap()) else {
+        panic!("{} {name}, {n}: no convergence", T::NAME);
+    };
+    let v = Tensor::from_vec(vectors, &[n, n]).unwrap();
+    // A V - V diag(values), relative to A, whose norm is at most √n times larger than that of one column's image.
+    let left = matmul(a, &v).unwrap();
+    let mut scaled = v.contiguous_slice().unwrap().to_vec();
+    for i in 0..scaled.len() {
+        scaled[i] = scaled[i] * values[i % n];
+    }
+    let gap = norm(&(&left - &Tensor::from_vec(scaled, &[n, n]).unwrap()));
+    let size = norm(a);
+    let rest = if size == 0.0 { gap } else { gap / size };
+    let limit = bound::<T>(n, n);
+    assert!(rest <= limit, "{} {name}, {n}: {rest:e}, but the bound is {limit:e}", T::NAME);
+    for j in 0..n {
+        let column = matrix(n, 1, |i, _| v.get(&[i, j]).unwrap());
+        assert!((norm(&column) - 1.0).abs() <= limit, "{name}: the norm of vector {j}");
+    }
+    values
+}
+
+/// Matches each number in `wanted` with the closest one that is left in `found`, and gives the largest distance.
+fn largest_gap<T: LinalgScalar>(wanted: &[T], found: &[T]) -> f64 {
+    let mut left = found.to_vec();
+    let mut worst = 0.0f64;
+    for &x in wanted {
+        let (mut best, mut gap) = (0, f64::INFINITY);
+        for i in 0..left.len() {
+            let (re, im) = (left[i] - x).into_parts();
+            let distance = re.to_f64().hypot(im.to_f64());
+            if distance < gap {
+                best = i;
+                gap = distance;
+            }
+        }
+        left.swap_remove(best);
+        worst = worst.max(gap);
+    }
+    worst
+}
+
+fn check_sizes<T: LinalgScalar + RandomScalar>() {
+    for n in SIZES {
+        for (name, a) in special::<T>(n, n) {
+            check(name, &a);
+        }
+        for (name, values) in known_values(n, T::Part::epsilon() > 1e-10) {
+            check(name, &with_values::<T>(n, n, &values, 5));
+        }
+
+        // Normal matrices, whose eigenvalues are as well conditioned as can be.
+        let q = crate::qr(&Tensor::<T>::rand_normal(&[n, n], 6)).unwrap().q;
+        let angle = |i: usize| 2.0 * std::f64::consts::PI * (i * i % 7) as f64 / 7.0;
+        let wanted: Vec<T> = (0..n).map(|i| number(angle(i).cos(), angle(i).sin())).collect();
+        let d = matrix(n, n, |i, j| if i == j { wanted[i] } else { T::zero() });
+        let found = check("unitary", &matmul(&matmul(&q, &d).unwrap(), &adjoint(&q)).unwrap());
+        assert!(largest_gap(&wanted, &found) <= bound::<T>(n, n));
+
+        // A triangular matrix, as it is.
+        let random = Tensor::<T>::rand_normal(&[n, n], 8);
+        check("triangular", &matrix(n, n, |i, j| if i <= j { random.get(&[i, j]).unwrap() } else { T::zero() }));
+        // The powers of a cyclic shift are all as far from triangular as can be.
+        check("cyclic", &matrix(n, n, |i, j| if (i + 1) % n == j { T::one() } else { T::zero() }));
+    }
+}
+
+#[test]
+fn single_matrices() {
+    check_sizes::<Complex32>();
+}
+
+#[test]
+fn double_matrices() {
+    check_sizes::<Complex64>();
+}
+
+/// Matrices with fewer eigenvectors than rows, or nearly so. Only the residuals mean something here.
+#[test]
+fn defective_matrices() {
+    fn all<T: LinalgScalar + RandomScalar>() {
+        for n in SIZES {
+            let q = crate::qr(&Tensor::<T>::rand_normal(&[n, n], 6)).unwrap().q;
+            for (name, near) in [("defective", 0.0), ("nearly defective", 1e-10)] {
+                for size in [n, 4, 2] {
+                    // Jordan blocks of this size, and then the same in other coordinates.
+                    let jordan = matrix(n, n, |i, j| {
+                        if i == j {
+                            number(1.0 + (i / size) as f64 * 0.1 + near * i as f64, 0.5)
+                        } else if i + 1 == j && j % size != 0 {
+                            T::one()
+                        } else {
+                            T::zero()
+                        }
+                    });
+                    check(name, &jordan);
+                    check(name, &matmul(&matmul(&q, &jordan).unwrap(), &adjoint(&q)).unwrap());
+                }
+            }
+        }
+    }
+    all::<Complex32>();
+    all::<Complex64>();
+}
+
+#[test]
+fn numbers_near_the_ends_of_the_range() {
+    let a = Tensor::<Complex64>::rand_normal(&[70, 70], 1);
+    let wanted = check("range", &a);
+    for size in [1e300, 1e-290] {
+        let Factors { values, .. } = decompose(70, a.scale(number(size, 0.0)).contiguous_slice().unwrap()).unwrap();
+        let found: Vec<Complex64> = values.iter().map(|z| Complex64::new(z.re / size, z.im / size)).collect();
+        assert!(largest_gap(&wanted, &found) <= 1e-12);
+    }
+}

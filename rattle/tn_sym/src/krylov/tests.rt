@@ -1,0 +1,75 @@
+//! The Rust crate's test, with its tolerances, and one of our own.
+
+use super::*;
+use crate::contract::contract;
+use crate::index::TensorIndex;
+use crate::symmetry::{Flow, Symmetry};
+use num_complex::Complex64;
+use tn_core::Tensor;
+use tn_linalg::{LinearOp, eigh, lanczos_ground};
+
+/// The product with a symmetric matrix, whose legs are `row` (`In`) and `col` (`Out`), on vectors with the leg `col` (`In`).
+struct SymOp {
+    m: SymmetricTensor<f64>,
+}
+
+impl LinearOp<f64> for SymOp {
+    type V = SymmetricTensor<f64>;
+    fn matvec(&self, v: &SymmetricTensor<f64>) -> SymmetricTensor<f64> {
+        let out = contract(&self.m, v, None).unwrap();
+        let index = out.indices()[0].relabel("col");
+        SymmetricTensor::new(out.blocks().map(|(k, b)| (k.clone(), b.clone())).collect(), vec![index]).unwrap()
+    }
+}
+
+fn u1(charges: &[i64], flow: Flow, label: &str) -> TensorIndex {
+    TensorIndex::from_charges(Symmetry::U1, charges, flow, label).unwrap()
+}
+
+#[test]
+fn lanczos_ground_on_symmetric_vectors_matches_dense_eigh() {
+    let charges = [0i64, 0, 1, 1, 1, 2];
+    let g = Tensor::<f64>::rand_normal(&[6, 6], 77);
+    let sym_dense = (&g + &g.t().contiguous()).scale(0.5);
+    let mut masked = Tensor::<f64>::zeros(&[6, 6]);
+    for i in 0..6 {
+        for j in 0..6 {
+            if charges[i] == charges[j] {
+                masked.set(&[i, j], sym_dense.get(&[i, j]).unwrap()).unwrap();
+            }
+        }
+    }
+    let indices = vec![u1(&charges, Flow::In, "row"), u1(&charges, Flow::Out, "col")];
+    let m = SymmetricTensor::from_dense(&masked, indices, 1e-12).unwrap();
+
+    // A vector has only the block of charge 0, so the lowest eigenvalue is that of the matrix's part there.
+    let v0 = SymmetricTensor::<f64>::rand_normal(vec![u1(&charges, Flow::In, "col")], 3).unwrap();
+    let spanned: Vec<i64> = v0.block_keys().iter().map(|k| k[0]).collect();
+    let mut want_restricted = f64::INFINITY;
+    for q in spanned {
+        let idxs: Vec<usize> = (0..6).filter(|&i| charges[i] == q).collect();
+        let n = idxs.len();
+        let mut sub = Tensor::<f64>::zeros(&[n, n]);
+        for a in 0..n {
+            for b in 0..n {
+                sub.set(&[a, b], masked.get(&[idxs[a], idxs[b]]).unwrap()).unwrap();
+            }
+        }
+        want_restricted = want_restricted.min(eigh(&sub).unwrap().values.get(&[0]).unwrap());
+    }
+
+    let r = lanczos_ground(&SymOp { m }, &v0, 100, 1e-12).unwrap();
+    assert!((r.eigenvalue - want_restricted).abs() < 1e-10);
+    assert!((KrylovVector::<f64>::norm(&r.eigenvector) - 1.0).abs() < 1e-10);
+}
+
+#[test]
+fn operations_are_those_of_the_dense_tensors() {
+    let indices = vec![u1(&[0, 1, 1, 2], Flow::In, "a"), u1(&[2, 0, 1, 1, 0], Flow::Out, "b")];
+    let a = SymmetricTensor::<Complex64>::rand_normal(indices.clone(), 1).unwrap();
+    let b = SymmetricTensor::<Complex64>::rand_normal(indices, 20).unwrap();
+    let alpha = Complex64::new(0.5, -2.0);
+    let (x, y) = (a.todense(), b.todense());
+    assert!((KrylovVector::dot(&a, &b) - KrylovVector::dot(&x, &y)).norm() < 1e-12);
+    assert!((&a.axpy(alpha, &b).todense() - &KrylovVector::axpy(&x, alpha, &y)).norm() < 1e-12);
+}

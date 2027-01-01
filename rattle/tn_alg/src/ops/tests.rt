@@ -1,0 +1,39 @@
+//! The Rust crate's tests, with their tolerances, and one of our own.
+
+use super::*;
+use tn_core::{einsum, matmul};
+
+#[test]
+fn spin_half_algebra() {
+    // [S^+, S^−] = 2 S^z ; S^z S^+ − S^+ S^z = S^+
+    let comm = &matmul(&sp(), &sm()).unwrap() - &matmul(&sm(), &sp()).unwrap();
+    assert!((&comm - &sz().scale(2.0)).norm() < 1e-15);
+    let c2 = &matmul(&sz(), &sp()).unwrap() - &matmul(&sp(), &sz()).unwrap();
+    assert!((&c2 - &sp()).norm() < 1e-15);
+}
+
+#[test]
+fn kron_hand_values_and_identity() {
+    // sz ⊗ id: diag(0.5, 0.5, -0.5, -0.5)
+    let k = kron(&sz(), &id2()).unwrap();
+    assert_eq!(k.shape(), &[4, 4]);
+    for (i, want) in [0.5, 0.5, -0.5, -0.5].iter().enumerate() {
+        assert_eq!(k.get(&[i, i]), Some(*want));
+    }
+    // id ⊗ sz: diag(0.5, -0.5, 0.5, -0.5), so the order matters.
+    let k2 = kron(&id2(), &sz()).unwrap();
+    assert_eq!(k2.get(&[1, 1]), Some(-0.5));
+    assert_eq!(k2.get(&[2, 2]), Some(0.5));
+}
+
+/// The Rust crate takes the Kronecker product by einsum.
+#[test]
+fn kron_is_the_outer_product() {
+    let a = Tensor::<f64>::rand_normal(&[2, 3], 1);
+    let b = Tensor::<f64>::rand_normal(&[5, 4], 2).t();
+    let expected = einsum("ij,kl->ikjl", &[&a, &b]).unwrap().reshape(&[8, 15]).unwrap();
+    assert_eq!((&kron(&a, &b).unwrap() - &expected).norm(), 0.0);
+    assert_eq!(kron(&a, &Tensor::zeros(&[0, 2])).unwrap().shape(), &[0, 6]);
+    assert_eq!(kron(&a, &Tensor::zeros(&[2, 0])).unwrap().shape(), &[4, 0]);
+    assert!(kron(&a, &Tensor::zeros(&[2])).is_err());
+}

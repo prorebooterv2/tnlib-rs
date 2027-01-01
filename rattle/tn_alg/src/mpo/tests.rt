@@ -1,0 +1,191 @@
+//! The Rust crate's tests, with their tolerances, and some of our own.
+
+use super::*;
+use crate::testing::{Terms, dense_hamiltonian, heisenberg_terms};
+use crate::ops::{sm, sp, sx, sz};
+use tn_core::matmul;
+use tn_mpo_plan::{Plan, plan};
+
+fn build_auto(l: usize, terms: &Terms) -> Mpo<f64> {
+    let mut am = AutoMpo::<f64>::new(l, 2);
+    for (c, ops) in terms {
+        let refs: Vec<(usize, &Tensor<f64>)> = ops.iter().map(|(s, o)| (*s, o)).collect();
+        am.add_term(*c, &refs).unwrap();
+    }
+    am.build().unwrap()
+}
+
+#[test]
+fn heisenberg_mpo_matches_ed_l4_l6_l8() {
+    for l in [4usize, 6, 8] {
+        let terms = heisenberg_terms(l);
+        let mpo = build_auto(l, &terms);
+        // Terms that share their channels keep the bonds' dimension at 5.
+        assert_eq!(mpo.site(1).shape()[0], 5, "L={l} bond dim");
+        let dense = mpo.to_dense().unwrap();
+        let ed = dense_hamiltonian(l, &terms);
+        let dev = (&dense - &ed).norm();
+        assert!(dev < 1e-12 * (1.0 + ed.norm()), "L={l} dev {dev}");
+    }
+}
+
+#[test]
+fn tfim_and_long_range_match_ed() {
+    let l = 5;
+    let mut terms = Vec::new();
+    for i in 0..l - 1 {
+        terms.push((-1.0, vec![(i, sx()), (i + 1, sx())]));
+    }
+    for i in 0..l {
+        terms.push((-0.7, vec![(i, sz())]));
+    }
+    // A pair with other sites in between.
+    terms.push((0.3, vec![(0, sp()), (3, sm())]));
+    let mpo = build_auto(l, &terms);
+    let dense = mpo.to_dense().unwrap();
+    let ed = dense_hamiltonian(l, &terms);
+    assert!((&dense - &ed).norm() < 1e-12 * (1.0 + ed.norm()));
+}
+
+/// Every pair of sites, in no order, so that channels are shared in many ways, and a chain of one site.
+#[test]
+fn all_pairs_match_ed() {
+    let l = 6;
+    let mut terms = Vec::new();
+    for step in [2, 5, 1, 3, 4] {
+        for i in (0..l - step).rev() {
+            let c = 0.1 * (i + 2 * step) as f64;
+            terms.push((c, vec![(i + step, sm()), (i, sp())]));
+            terms.push((-c, vec![(i, sz()), (i + step, sx())]));
+        }
+    }
+    let mpo = build_auto(l, &terms);
+    let ed = dense_hamiltonian(l, &terms);
+    assert!((&mpo.to_dense().unwrap() - &ed).norm() < 1e-12 * (1.0 + ed.norm()));
+
+    let single: Terms = vec![(2.0, vec![(0, sx())]), (3.0, vec![(0, sz())])];
+    let ed = dense_hamiltonian(1, &single);
+    assert_eq!((&build_auto(1, &single).to_dense().unwrap() - &ed).norm(), 0.0);
+}
+
+#[test]
+fn expectation_matches_dense_quadratic_form() {
+    let l = 5;
+    let mpo = build_auto(l, &heisenberg_terms(l));
+    let psi = Mps::<f64>::random(l, 2, 4, 33).unwrap();
+    let e = mpo.expectation(&psi).unwrap();
+    let v = psi.to_dense().unwrap();
+    let h = mpo.to_dense().unwrap();
+    let hv = matmul(&h, &v.reshape(&[1 << l, 1]).unwrap()).unwrap();
+    let want: f64 = v.iter_logical().zip(hv.iter_logical()).map(|(a, b)| a * b).sum();
+    assert!((e - want).abs() < 1e-10 * (1.0 + want.abs()));
+}
+
+#[test]
+fn autompo_validation() {
+    let mut am = AutoMpo::<f64>::new(4, 2);
+    assert!(am.add_term(1.0, &[]).is_err());
+    assert!(am.add_term(1.0, &[(0, &sz()), (0, &sz())]).is_err()); // the same site
+    assert!(am.add_term(1.0, &[(9, &sz())]).is_err()); // out of range
+    let bad = Tensor::<f64>::zeros(&[3, 3]);
+    assert!(am.add_term(1.0, &[(0, &bad)]).is_err()); // wrong dimensions
+}
+
+/// All lists of at most `most` of the terms that fit on `l` sites, in every order and with repetitions.
+fn all_lists(l: usize, most: usize) -> Vec<Vec<Span>> {
+    let mut spans = Vec::new();
+    for first in 0..l {
+        for last in first..l {
+            spans.push(Span { first, last });
+        }
+    }
+    let mut lists: Vec<Vec<Span>> = vec![Vec::new()];
+    let mut start = 0;
+    for _ in 0..most {
+        let end = lists.len();
+        for k in start..end {
+            for &span in &spans {
+                let mut longer = lists[k].clone();
+                longer.push(span);
+                lists.push(longer);
+            }
+        }
+        start = end;
+    }
+    lists
+}
+
+/// A number for each operator: 0 for the identity, and two for each term.
+fn code(op: Op) -> usize {
+    match op {
+        Op::Identity => 0,
+        Op::First(t) => 2 * t + 1,
+        Op::Second(t) => 2 * t + 2,
+    }
+}
+
+/// The operators along each path from a state at a site to the last state at the right end.
+fn paths(plan: &Plan, l: usize, site: usize, state: usize, so_far: &mut Vec<usize>, found: &mut Vec<Vec<usize>>) {
+    if site == l {
+        if state == plan.channels + 1 {
+            found.push(so_far.clone());
+        }
+        return;
+    }
+    for step in &plan.steps {
+        if step.site == site && step.left == state {
+            so_far.push(code(step.op));
+            paths(plan, l, site + 1, step.right, so_far, found);
+            so_far.pop();
+        }
+    }
+}
+
+/// `tn_mpo_plan` proves this for every list. Here its contract is read again, by code that doesn't share its definitions.
+#[test]
+fn plans_have_one_path_for_each_term() {
+    for (l, most) in [(0, 1), (1, 4), (2, 4), (3, 4), (4, 3), (6, 2)] {
+        for spans in all_lists(l, most) {
+            let plan = plan(l, &spans).unwrap();
+            let mut found = Vec::new();
+            paths(&plan, l, 0, 0, &mut Vec::new(), &mut found);
+            let mut wanted: Vec<Vec<usize>> = Vec::new();
+            for (t, span) in spans.iter().enumerate() {
+                let mut word = vec![0; l];
+                word[span.last] = 2 * t + 2;
+                word[span.first] = 2 * t + 1;
+                wanted.push(word);
+            }
+            found.sort();
+            wanted.sort();
+            assert_eq!(found, wanted);
+            let crossing = |k: usize| spans.iter().filter(|span| span.first <= k && k < span.last).count();
+            assert_eq!(plan.channels, (0..l).map(crossing).max().unwrap_or(0));
+        }
+    }
+    assert!(plan(3, &[Span { first: 0, last: 3 }]).is_none());
+    assert!(plan(3, &[Span { first: 1, last: 0 }]).is_none());
+    assert!(plan(0, &[Span { first: 0, last: 0 }]).is_none());
+}
+
+/// With small whole numbers, sums and products are exact. So this checks the step from the plan to tensors, bit by bit.
+#[test]
+fn whole_numbers_match_exactly() {
+    for (l, most) in [(1, 3), (2, 3), (3, 3), (4, 2)] {
+        for spans in all_lists(l, most) {
+            let mut terms = Vec::new();
+            for (t, span) in spans.iter().enumerate() {
+                let c = (t + 2) as f64;
+                let one = Tensor::from_vec(vec![1.0, c, -3.0, 2.0], &[2, 2]).unwrap();
+                let other = Tensor::from_vec(vec![c, 5.0, 0.0, -1.0], &[2, 2]).unwrap();
+                let mut ops = vec![(span.first, one)];
+                if span.first < span.last {
+                    ops.push((span.last, other));
+                }
+                terms.push((c + 5.0, ops));
+            }
+            let dense = build_auto(l, &terms).to_dense().unwrap();
+            assert_eq!((&dense - &dense_hamiltonian(l, &terms)).norm(), 0.0);
+        }
+    }
+}

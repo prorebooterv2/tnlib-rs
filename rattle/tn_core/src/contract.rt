@@ -1,0 +1,103 @@
+//! Contractions of two tensors, by a product of matrices.
+
+use crate::error::TnError;
+use crate::gemm;
+use crate::scalar::Scalar;
+use crate::tensor::{Tensor, are_distinct_axes, count, new_length};
+use num_complex::{Complex32, Complex64};
+
+/// Scalars that have a matrix product. Closed, like `Scalar`.
+pub trait GemmScalar: Scalar {
+    /// Overwrites `c` with the product of `a` (`m` by `k`) and `b` (`k` by `n`), all contiguous, row by row. It
+    /// panics if a slice doesn't have exactly the matrix's length.
+    fn gemm(m: usize, k: usize, n: usize, a: &[Self], b: &[Self], c: &mut [Self]);
+}
+
+macro_rules! impl_gemm {
+    ($($t:ty, $f:path;)*) => {$(
+        impl GemmScalar for $t {
+            #[inline]
+            fn gemm(m: usize, k: usize, n: usize, a: &[Self], b: &[Self], c: &mut [Self]) {
+                $f(m, k, n, a, b, c);
+            }
+        }
+    )*};
+}
+
+impl_gemm! {
+    f32, gemm::sgemm;
+    f64, gemm::dgemm;
+    Complex32, gemm::cgemm;
+    Complex64, gemm::zgemm;
+}
+
+/// The product of an `m` by `k` and a `k` by `n` matrix.
+pub fn matmul<T: GemmScalar>(a: &Tensor<T>, b: &Tensor<T>) -> Result<Tensor<T>, TnError> {
+    if a.ndim() != 2 || b.ndim() != 2 || a.shape()[1] != b.shape()[0] {
+        return Err(TnError::ShapeMismatch { expected: a.shape().to_vec(), got: b.shape().to_vec() });
+    }
+    let (m, k, n) = (a.shape()[0], a.shape()[1], b.shape()[1]);
+    let (a, b) = (a.contiguous(), b.contiguous());
+    let a = a.contiguous_slice().expect("contiguous() is canonical");
+    let b = b.contiguous_slice().expect("contiguous() is canonical");
+    let mut out = vec![T::zero(); new_length::<T>(&[m, n])?];
+    T::gemm(m, k, n, a, b, &mut out);
+    Tensor::from_vec(out, &[m, n])
+}
+
+/// Contracts `axes_a[i]` of `a` with `axes_b[i]` of `b`.
+///
+/// The result has the free axes of `a`, in order, and then those of `b`.
+pub fn tensordot<T: GemmScalar>(
+    a: &Tensor<T>,
+    b: &Tensor<T>,
+    axes_a: &[usize],
+    axes_b: &[usize],
+) -> Result<Tensor<T>, TnError> {
+    if axes_a.len() != axes_b.len() {
+        return Err(TnError::InvalidAxes { axes: axes_a.to_vec(), ndim: axes_b.len() });
+    }
+    check_axes(axes_a, a.ndim())?;
+    check_axes(axes_b, b.ndim())?;
+    for i in 0..axes_a.len() {
+        if a.shape()[axes_a[i]] != b.shape()[axes_b[i]] {
+            return Err(TnError::ShapeMismatch { expected: a.shape().to_vec(), got: b.shape().to_vec() });
+        }
+    }
+
+    let (free_a, free_b) = (other_axes(axes_a, a.ndim()), other_axes(axes_b, b.ndim()));
+    let (dims_a, dims_b) = (pick(a.shape(), &free_a), pick(b.shape(), &free_b));
+    // One of these can stop at `usize::MAX` if its tensor is empty. The product is then empty too, or an error.
+    let (m, n) = (count(&dims_a), count(&dims_b));
+    let k = count(&pick(a.shape(), axes_a));
+
+    // Permute to [free.., contracted..] and [contracted.., free..], and multiply those as matrices.
+    let a = a.permute(&joined(&free_a, axes_a))?.reshape(&[m, k])?;
+    let b = b.permute(&joined(axes_b, &free_b))?.reshape(&[k, n])?;
+    matmul(&a, &b)?.reshape(&joined(&dims_a, &dims_b))
+}
+
+fn check_axes(axes: &[usize], ndim: usize) -> Result<(), TnError> {
+    if are_distinct_axes(axes, ndim) {
+        Ok(())
+    } else {
+        Err(TnError::InvalidAxes { axes: axes.to_vec(), ndim })
+    }
+}
+
+fn other_axes(axes: &[usize], ndim: usize) -> Vec<usize> {
+    (0..ndim).filter(|i| !axes.contains(i)).collect()
+}
+
+fn pick(shape: &[usize], axes: &[usize]) -> Vec<usize> {
+    axes.iter().map(|&i| shape[i]).collect()
+}
+
+fn joined(first: &[usize], second: &[usize]) -> Vec<usize> {
+    let mut all = first.to_vec();
+    all.extend_from_slice(second);
+    all
+}
+
+#[cfg(test)]
+mod tests;

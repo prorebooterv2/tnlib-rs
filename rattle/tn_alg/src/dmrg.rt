@@ -1,0 +1,231 @@
+//! The ground state of a finite chain by DMRG, without symmetry. Sweeps optimize two sites at a time, and cut them apart by
+//! a truncated SVD. More sweeps can then refine one site at a time.
+
+use crate::chain::Chain;
+use crate::mpo::Mpo;
+use crate::mps::{Mps, split_right};
+use crate::observe::{BondUpdate, DmrgEvent};
+use crate::ops::{sx, sz};
+use crate::tools::{Cut, cut, elements, real, scale_axis, truncation, unit_spectrum};
+use tn_core::{Tensor, TnError, tensordot};
+use tn_linalg::{LinalgScalar, TruncationSpec, lanczos_ground};
+
+#[derive(Debug, Clone)]
+pub struct DmrgConfig {
+    /// The largest dimension of a bond.
+    pub max_bond_dim: usize,
+    /// How often to sweep to the right and back.
+    pub num_sweeps: usize,
+    /// The run stops once a sweep changes the energy by less than this.
+    pub convergence_tol: f64,
+    pub lanczos_max_iter: usize,
+    pub lanczos_tol: f64,
+    /// The largest relative error of each truncation, as in `TruncationSpec`.
+    pub svd_trunc_err: Option<f64>,
+}
+
+impl Default for DmrgConfig {
+    fn default() -> Self {
+        DmrgConfig {
+            max_bond_dim: 32,
+            num_sweeps: 10,
+            convergence_tol: 1e-10,
+            lanczos_max_iter: 60,
+            lanczos_tol: 1e-12,
+            svd_trunc_err: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DmrgResult<T> {
+    /// That of the last bond that was optimized.
+    pub energy: f64,
+    pub energies_per_sweep: Vec<f64>,
+    pub mps: Mps<T>,
+}
+
+/// For each of the two sites of a tensor (l, p1, p2, r), the matrix of the inner products of its parts with state `i` and
+/// with state `j` there. The first of the two is conjugated.
+pub(crate) fn site_densities<T: LinalgScalar>(theta: &Tensor<T>) -> [Vec<T>; 2] {
+    let shape = theta.shape();
+    let (d1, d2, r) = (shape[1], shape[2], shape[3]);
+    let theta = theta.contiguous();
+    let mut first = vec![T::zero(); d1 * d1];
+    let mut second = vec![T::zero(); d2 * d2];
+    if theta.is_empty() {
+        return [first, second];
+    }
+    for pair in elements(&theta).chunks(d1 * d2 * r) {
+        for i in 0..d1 {
+            for j in 0..d1 {
+                let (a, b) = (&pair[i * d2 * r..(i + 1) * d2 * r], &pair[j * d2 * r..(j + 1) * d2 * r]);
+                first[i * d1 + j] += dot(a, b);
+            }
+            let part = &pair[i * d2 * r..(i + 1) * d2 * r];
+            for k in 0..d2 {
+                for l in 0..d2 {
+                    second[k * d2 + l] += dot(&part[k * r..(k + 1) * r], &part[l * r..(l + 1) * r]);
+                }
+            }
+        }
+    }
+    [first, second]
+}
+
+fn dot<T: LinalgScalar>(a: &[T], b: &[T]) -> T {
+    let mut sum = T::zero();
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        sum += x.conj() * y;
+    }
+    sum
+}
+
+/// The expectation values of a real operator on the two sites, from `site_densities`.
+pub(crate) fn site_values<T: LinalgScalar>(densities: &[Vec<T>; 2], op: &Tensor<f64>) -> (f64, f64) {
+    let value = |density: &Vec<T>| {
+        let mut sum = 0.0;
+        for (x, &y) in op.iter_logical().zip(density.iter()) {
+            sum += x * real(y);
+        }
+        sum
+    };
+    (value(&densities[0]), value(&densities[1]))
+}
+
+pub struct Dmrg;
+
+impl Dmrg {
+    /// Sweeps over pairs of sites, from the left end to the right one and back.
+    pub fn run<T: LinalgScalar>(mpo: &Mpo<T>, psi0: &Mps<T>, cfg: &DmrgConfig) -> Result<DmrgResult<T>, TnError> {
+        Self::run_observed(mpo, psi0, cfg, &mut |_| true)
+    }
+
+    /// The same, and tells `obs` of each step. If that returns `false`, the run stops and gives the state so far.
+    pub fn run_observed<T: LinalgScalar>(
+        mpo: &Mpo<T>,
+        psi0: &Mps<T>,
+        cfg: &DmrgConfig,
+        obs: &mut dyn FnMut(DmrgEvent) -> bool,
+    ) -> Result<DmrgResult<T>, TnError> {
+        let mut chain = Chain::new(mpo, psi0, 2, "2-site DMRG")?;
+        let spec = truncation(cfg.max_bond_dim, cfg.svd_trunc_err);
+        let last_bond = chain.length() - 2;
+        let mut energies = Vec::new();
+        let energy = sweep_bonds(last_bond, cfg, obs, &mut energies, |sweep, bond, moving_right| {
+            optimize_bond(&mut chain, bond, cfg, &spec, sweep, moving_right)
+        })?;
+        Ok(DmrgResult { energy, energies_per_sweep: energies, mps: chain.psi })
+    }
+
+    /// Sweeps over single sites, which keep the bonds' dimensions.
+    pub fn refine_one_site<T: LinalgScalar>(
+        mpo: &Mpo<T>,
+        psi0: &Mps<T>,
+        num_sweeps: usize,
+        lanczos_max_iter: usize,
+        lanczos_tol: f64,
+    ) -> Result<DmrgResult<T>, TnError> {
+        let mut chain = Chain::new(mpo, psi0, 1, "1-site DMRG")?;
+        let last = chain.length() - 1;
+        let mut energy = f64::INFINITY;
+        let mut energies = Vec::new();
+        for _ in 0..num_sweeps {
+            for k in 0..last + 1 {
+                let found = lanczos_ground(&chain.one_site(k), chain.psi.site(k), lanczos_max_iter, lanczos_tol)?;
+                energy = found.eigenvalue;
+                if k == last {
+                    chain.psi.set_site(k, found.eigenvector);
+                } else {
+                    let (q, r) = split_right(&found.eigenvector)?;
+                    chain.psi.set_site(k, q);
+                    chain.psi.set_site(k + 1, tensordot(&r, chain.psi.site(k + 1), &[1], &[0])?);
+                    chain.update_left(k)?;
+                }
+            }
+            chain.restart()?;
+            energies.push(energy);
+        }
+        Ok(DmrgResult { energy, energies_per_sweep: energies, mps: chain.psi })
+    }
+}
+
+/// Runs the sweeps, given the step that optimizes one bond, and tells the observer of them. It gives the last energy, and
+/// adds that of each whole sweep to `energies`.
+pub(crate) fn sweep_bonds(
+    last_bond: usize,
+    cfg: &DmrgConfig,
+    obs: &mut dyn FnMut(DmrgEvent) -> bool,
+    energies: &mut Vec<f64>,
+    mut optimize: impl FnMut(usize, usize, bool) -> Result<BondUpdate, TnError>,
+) -> Result<f64, TnError> {
+    let mut energy = f64::INFINITY;
+    for sweep in 0..cfg.num_sweeps {
+        let before = energy;
+        for step in 0..2 * (last_bond + 1) {
+            let moving_right = step <= last_bond;
+            let bond = if moving_right { step } else { 2 * last_bond + 1 - step };
+            let update = optimize(sweep, bond, moving_right)?;
+            energy = update.energy;
+            if !obs(DmrgEvent::Bond(update)) {
+                return Ok(energy);
+            }
+        }
+        energies.push(energy);
+        if !obs(DmrgEvent::SweepDone { sweep, energy }) {
+            return Ok(energy);
+        }
+        if (before - energy).abs() < cfg.convergence_tol {
+            break;
+        }
+    }
+    obs(DmrgEvent::Done { energy });
+    Ok(energy)
+}
+
+/// Replaces two sites by the ground state of their effective Hamiltonian, and takes the one that the sweep leaves into its
+/// environment.
+fn optimize_bond<T: LinalgScalar>(
+    chain: &mut Chain<'_, T>,
+    k: usize,
+    cfg: &DmrgConfig,
+    spec: &TruncationSpec,
+    sweep: usize,
+    moving_right: bool,
+) -> Result<BondUpdate, TnError> {
+    let theta = tensordot(chain.psi.site(k), chain.psi.site(k + 1), &[2], &[0])?;
+    let found = lanczos_ground(&chain.two_sites(k), &theta, cfg.lanczos_max_iter, cfg.lanczos_tol)?;
+    let theta = found.eigenvector;
+    let (mut site_sz, mut site_sx) = (None, None);
+    if theta.shape()[1] == 2 && theta.shape()[2] == 2 {
+        let densities = site_densities(&theta);
+        site_sz = Some(site_values(&densities, &sz()));
+        site_sx = Some(site_values(&densities, &sx()));
+    }
+    let Cut { left, values, right, truncation_err } = cut(&theta, spec)?;
+    let spectrum = unit_spectrum(&values);
+    if moving_right {
+        chain.psi.set_site(k, left);
+        chain.psi.set_site(k + 1, scale_axis(&right, 0, &spectrum));
+        chain.update_left(k)?;
+    } else {
+        chain.psi.set_site(k, scale_axis(&left, 2, &spectrum));
+        chain.psi.set_site(k + 1, right);
+        chain.update_right(k + 1)?;
+    }
+    Ok(BondUpdate {
+        sweep,
+        bond: k,
+        moving_right,
+        energy: found.eigenvalue,
+        bond_dim: spectrum.len(),
+        spectrum,
+        truncation_err,
+        sectors: None,
+        site_sz,
+        site_sx,
+    })
+}
+
+#[cfg(test)]
+mod tests;

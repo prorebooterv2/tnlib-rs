@@ -1,0 +1,284 @@
+//! The reduction to a real bidiagonal matrix.
+//!
+//! It is that of LAPACK's `dgebrd`: a block's updates `A - P Qᴴ` are put off until its end, where they are one product
+//! of matrices. As in Howell and others' "Cache Efficient Bidiagonalization Using BLAS 2.5 Operators", the products of
+//! the rest of the matrix with a column's two reflectors are taken in a single pass over it.
+
+use crate::numbers::{Factor, Number, Numbers, View, ViewMut, Workspace};
+use crate::numbers::{axpy, columns_axpy, columns_dot, gemm_add, transpose};
+use crate::reflect::reflect;
+use crate::scalar::LinalgReal;
+use crate::threads::{LARGE, LEAST_PASS, PARTS, Team, lock, threads_for};
+use std::sync::Mutex;
+
+/// Columns that are reduced before the rest of the matrix is updated.
+const BLOCK: usize = 16;
+pub struct Reduced<R> {
+    pub diagonal: Vec<f64>,
+    /// The numbers above the diagonal, one fewer.
+    pub above: Vec<f64>,
+    pub left_taus: Vec<Number<R>>,
+    /// Column `k` has reflector `k` from row `k + 1` on. Each column has as many rows as the matrix has columns.
+    pub right: Numbers<R>,
+    pub right_taus: Vec<Number<R>>,
+}
+
+/// Reduces `b`, whose `n` columns of `rows >= n` numbers are contiguous. Its column `k` gets left reflector `k`, from row
+/// `k` on.
+pub fn reduce<R: LinalgReal>(rows: usize, n: usize, b: &mut Numbers<R>, space: &mut Workspace<R>) -> Reduced<R> {
+    let is_complex = b.is_complex();
+    let none = Number::real(R::zero());
+    let mut reduced = Reduced {
+        diagonal: vec![0.0; n],
+        above: vec![0.0; n - 1],
+        left_taus: vec![none; n],
+        right: Numbers::zeros(n * n, is_complex),
+        right_taus: vec![none; n - 1],
+    };
+    // Columns 2i and 2i + 1 of P and of Q belong to the left and to the right reflector of the block's column i.
+    let width = 2 * BLOCK.min(n);
+    let mut p = Factor::zeros(width * rows, is_complex);
+    let mut q = Numbers::zeros(width * n, is_complex);
+    let mut q_rows = Numbers::zeros(width * n, is_complex);
+    let mut start = 0;
+    while start < n {
+        let end = (start + BLOCK).min(n);
+        let (mut own, rest) = b.split_at_mut(end * rows);
+        let rest = rest.view();
+        let mut reduce_with = |parts: &[Mutex<Part<R>>], run: &dyn Fn()| {
+            reduce_block(rows, n, start, end, &mut own, rest, parts, run, &mut p.numbers, &mut q, &mut reduced);
+        };
+        if n - end < LARGE {
+            reduce_with(&[], &|| ());
+        } else {
+            // The parts depend only on the sizes, so that the rounding does too.
+            let width = (n - end).div_ceil(PARTS).next_multiple_of(4);
+            let parts: Vec<Mutex<Part<R>>> = (end..n)
+                .step_by(width)
+                .map(|from| Mutex::new(Part::new(rows, from, (from + width).min(n), is_complex)))
+                .collect();
+            let work = |part: &mut Part<R>| part.multiply(rows, rest.range((part.from - end) * rows, (part.to - end) * rows));
+            let threads = threads_for(space.threads, rest.len(), LEAST_PASS);
+            Team::lead(threads, &parts, &work, |team| reduce_with(&parts, &|| team.run()));
+        }
+        if end < n {
+            subtract_product(rows, n, end, 2 * (end - start), b, &mut p, &q, &mut q_rows, space);
+        }
+        start = end;
+    }
+    reduced
+}
+
+/// Subtracts the product of the first `k` columns of P and those of Q, conjugated and transposed, from the columns and
+/// rows from `end` on.
+fn subtract_product<R: LinalgReal>(
+    rows: usize,
+    n: usize,
+    end: usize,
+    k: usize,
+    b: &mut Numbers<R>,
+    p: &mut Factor<R>,
+    q: &Numbers<R>,
+    q_rows: &mut Numbers<R>,
+    space: &mut Workspace<R>,
+) {
+    let left = n - end;
+    let mut factor = q_rows.range_mut(0, k * left);
+    transpose(k, left, q.tail(end), n, &mut factor, k);
+    factor.negate();
+    factor.conjugate();
+    p.update(k * rows);
+    let mut rest = b.tail_mut(end * rows + end);
+    gemm_add(left, k, rows - end, factor.view(), k, p, end, rows, &mut rest, rows, space);
+}
+
+/// Reduces the columns `start..end` and as many rows. `own` has the columns up to `end`, and `rest` the others.
+///
+/// If there are `parts`, they have the columns of `rest` between them, and `run` does the work of all of them.
+fn reduce_block<R: LinalgReal>(
+    rows: usize,
+    n: usize,
+    start: usize,
+    end: usize,
+    own: &mut ViewMut<R>,
+    rest: View<R>,
+    parts: &[Mutex<Part<R>>],
+    run: &dyn Fn(),
+    p: &mut Numbers<R>,
+    q: &mut Numbers<R>,
+    reduced: &mut Reduced<R>,
+) {
+    let is_complex = own.is_complex();
+    let mut factors = Numbers::zeros(2 * BLOCK, is_complex);
+    let mut w = Numbers::zeros(n, is_complex);
+    let mut z = Numbers::zeros(rows, is_complex);
+    for k in start..end {
+        let done = 2 * (k - start);
+        let next = k + 1;
+
+        // Bring the column up to date, and reflect it.
+        negated_row(q.view(), n, k, &mut factors.range_mut(0, done));
+        let (mut before, after) = own.split_at_mut(next * rows);
+        let after = after.view();
+        let mut u = before.tail_mut(k * rows + k);
+        columns_axpy(p.tail(k), rows, factors.range(0, done), &mut u);
+        let (value, tau) = reflect(&mut u);
+        reduced.diagonal[k] = value.to_f64();
+        reduced.left_taus[k] = tau;
+        p.range_mut(done * rows + k, (done + 1) * rows).copy_from(u.view());
+        if next == n {
+            break;
+        }
+
+        // Bring the row, conjugated, up to date.
+        let mut row = w.tail_mut(next);
+        let in_block = end - next;
+        for j in 0..in_block {
+            row.set(j, after.get(j * rows + k).conj());
+        }
+        for j in in_block..row.len() {
+            row.set(j, rest.get((j - in_block) * rows + k).conj());
+        }
+        negated_row(p.view(), rows, k, &mut factors.range_mut(0, done));
+        columns_axpy(q.tail(next), n, factors.range(0, done), &mut row);
+
+        // Reflect the row, and multiply the rest of the matrix by both vectors.
+        let below = u.view().tail(1);
+        let (q_done, mut q_new) = q.split_at_mut(done * n);
+        let mut y = q_new.range_mut(next, n);
+        y.clear();
+        if done > 0 {
+            let mut factors = factors.range_mut(0, done);
+            columns_dot(p.tail(next), rows, below, &mut factors);
+            factors.negate();
+            columns_axpy(q_done.view().tail(next), n, factors.view(), &mut y);
+        }
+        let mut product = z.tail_mut(next);
+        product.clear();
+        if in_block > 0 {
+            let (mut row, mut y) = (row.range_mut(0, in_block), y.range_mut(0, in_block));
+            reflect_and_multiply(after.tail(next), rows, below, tau, &mut row, &mut y, &mut product);
+        }
+        if parts.is_empty() && end < n {
+            let (mut row, mut y) = (row.tail_mut(in_block), y.tail_mut(in_block));
+            reflect_and_multiply(rest.tail(next), rows, below, tau, &mut row, &mut y, &mut product);
+        }
+        for part in parts {
+            lock(part).load(next, below, tau, row.view(), y.view());
+        }
+        run();
+        for part in parts {
+            lock(part).unload(next, &mut row, &mut y, &mut product);
+        }
+
+        let first = row.get(0);
+        let (value, tau) = reflect(&mut row);
+        reduced.above[k] = value.to_f64();
+        reduced.right_taus[k] = tau;
+        q.range_mut((done + 1) * n + next, (done + 2) * n).copy_from(row.view());
+        reduced.right.range_mut(k * n + next, (k + 1) * n).copy_from(row.view());
+        let x_start = (done + 1) * rows;
+        let (p_done, mut p_new) = p.split_at_mut(x_start);
+        let mut x = p_new.range_mut(next, rows);
+        x.clear();
+        if tau == Number::real(R::zero()) {
+            continue;
+        }
+
+        // `product` is for the row before its reflection, which is `first - value` times the new one, plus `value` in
+        // the first place.
+        let next_column = if in_block > 0 { after } else { rest };
+        axpy(next_column.range(next, rows), Number::real(-value), &mut product);
+        axpy(product.view(), tau * (first - Number::real(value)).inverse(), &mut x);
+        let mut factors = factors.range_mut(0, done + 1);
+        columns_dot(q.tail(next), n, row.view(), &mut factors);
+        factors.scale(tau.scale(-R::one()));
+        columns_axpy(p_done.view().tail(next), rows, factors.view(), &mut x);
+    }
+}
+
+/// Some of the columns right of a block, and what `reflect_and_multiply` needs and finds for them. Each part has its own
+/// copy, so that no thread writes to what another one reads.
+struct Part<R> {
+    from: usize,
+    to: usize,
+    /// The first row of this round.
+    top: usize,
+    u: Numbers<R>,
+    tau: Number<R>,
+    row: Numbers<R>,
+    y: Numbers<R>,
+    z: Numbers<R>,
+}
+
+impl<R: LinalgReal> Part<R> {
+    fn new(rows: usize, from: usize, to: usize, is_complex: bool) -> Self {
+        Part {
+            from,
+            to,
+            top: 0,
+            u: Numbers::zeros(rows, is_complex),
+            tau: Number::real(R::zero()),
+            row: Numbers::zeros(to - from, is_complex),
+            y: Numbers::zeros(to - from, is_complex),
+            z: Numbers::zeros(rows, is_complex),
+        }
+    }
+
+    /// `row` and `y` start at column `top`.
+    fn load(&mut self, top: usize, u: View<R>, tau: Number<R>, row: View<R>, y: View<R>) {
+        self.top = top;
+        self.tau = tau;
+        self.u.range_mut(0, u.len()).copy_from(u);
+        self.row.view_mut().copy_from(row.range(self.from - top, self.to - top));
+        self.y.view_mut().copy_from(y.range(self.from - top, self.to - top));
+    }
+
+    /// `a` has this part's columns.
+    fn multiply(&mut self, rows: usize, a: View<R>) {
+        let length = rows - self.top;
+        let mut z = self.z.range_mut(0, length);
+        z.clear();
+        let (mut row, mut y) = (self.row.view_mut(), self.y.view_mut());
+        reflect_and_multiply(a.tail(self.top), rows, self.u.range(0, length), self.tau, &mut row, &mut y, &mut z);
+    }
+
+    /// Adds this part's `z` to the others'.
+    fn unload(&self, top: usize, row: &mut ViewMut<R>, y: &mut ViewMut<R>, z: &mut ViewMut<R>) {
+        row.range_mut(self.from - top, self.to - top).copy_from(self.row.view());
+        y.range_mut(self.from - top, self.to - top).copy_from(self.y.view());
+        axpy(self.z.range(0, z.len()), Number::real(R::one()), z);
+    }
+}
+
+/// See the kernels. `tau` is that of the left reflector.
+fn reflect_and_multiply<R: LinalgReal>(
+    a: View<R>,
+    stride: usize,
+    u: View<R>,
+    tau: Number<R>,
+    row: &mut ViewMut<R>,
+    y: &mut ViewMut<R>,
+    z: &mut ViewMut<R>,
+) {
+    if a.is_complex() {
+        R::reflect_and_multiply_complex(
+            [a.re, a.im],
+            stride,
+            [u.re, u.im],
+            [tau.re, tau.im],
+            [&mut *row.re, &mut *row.im],
+            [&mut *y.re, &mut *y.im],
+            [&mut *z.re, &mut *z.im],
+        );
+    } else {
+        R::reflect_and_multiply(a.re, stride, u.re, tau.re, row.re, y.re, z.re);
+    }
+}
+
+/// Row `i` of a matrix's first columns, negated and conjugated.
+pub fn negated_row<R: LinalgReal>(a: View<R>, stride: usize, i: usize, out: &mut ViewMut<R>) {
+    for j in 0..out.len() {
+        out.set(j, a.get(j * stride + i).conj().scale(-R::one()));
+    }
+}

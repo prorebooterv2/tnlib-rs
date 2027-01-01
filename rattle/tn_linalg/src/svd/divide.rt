@@ -1,0 +1,408 @@
+//! The SVD of an upper bidiagonal matrix by divide and conquer (Gu and Eisenstat, "A Divide-and-Conquer Algorithm for
+//! the Bidiagonal SVD"), with the deflation of LAPACK's `dlasd2`. COPYING.LAPACK has its license.
+//!
+//! A part of the matrix has `size` rows, and one more column, unless it is at the end. Without its middle row it falls
+//! apart into two smaller parts. In the bases of their singular vectors, the whole part is diagonal but for that row,
+//! and `secular` finds the singular values of such a matrix. Most of the time goes into multiplying the two halves'
+//! vectors by that matrix's.
+
+use super::iterate::{Rows, givens, iterate};
+use super::secular::find_root;
+use super::{SvdError, TINY, checked};
+use crate::numbers::Workspace;
+use crate::scalar::{LinalgReal, Places};
+
+/// Parts of at most this size are left to `iterate`.
+const LEAF: usize = 16;
+
+pub struct Parts<R> {
+    /// Left singular vector `i` is row `i` of `left`, and right vector `i` is row `i` of `right`.
+    pub left: Vec<R>,
+    pub right: Vec<R>,
+    /// The places of the singular values in ascending order.
+    pub order: Vec<usize>,
+}
+
+/// Overwrites `d`, the diagonal, with the singular values. `e` is above the diagonal, and is destroyed.
+///
+/// The values are in `f64` for every `R`, and the vectors in `R`. Without `has_left`, there are no left vectors.
+pub fn decompose<R: LinalgReal>(
+    d: &mut [f64],
+    e: &mut [f64],
+    has_left: bool,
+    space: &mut Workspace<R>,
+) -> Result<Parts<R>, SvdError> {
+    let n = d.len();
+    let mut divider = Divider {
+        n,
+        d,
+        e,
+        left: vec![R::zero(); if has_left { n * n } else { 0 }],
+        right: vec![R::zero(); n * n],
+        space,
+        gaps: Vec::new(),
+        weights: [Vec::new(), Vec::new()],
+        gathered: Vec::new(),
+    };
+    let order = divider.solve(0, n)?;
+    Ok(Parts { left: divider.left, right: divider.right, order })
+}
+
+struct Divider<'a, R: LinalgReal> {
+    n: usize,
+    d: &'a mut [f64],
+    e: &'a mut [f64],
+    /// The part with rows `start..start + size` has its left vectors in those rows and columns, and its right ones in
+    /// those rows and in its own columns. If it has an extra column, then row `start + size` of `right` is the unit
+    /// vector that is orthogonal to its rows.
+    left: Vec<R>,
+    right: Vec<R>,
+    space: &'a mut Workspace<R>,
+    // Buffers of `merge`.
+    gaps: Vec<f64>,
+    weights: [Vec<R>; 2],
+    gathered: Vec<R>,
+}
+
+/// Which half of the columns a pair of vectors is nonzero in.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Half {
+    First,
+    Both,
+    Second,
+}
+
+/// What is left of the middle problem once the values that hardly change are taken out.
+struct Deflated {
+    /// The rows of the values that change, by ascending value. The first is the middle row.
+    kept: Vec<usize>,
+    /// The rows whose values are done.
+    done: Vec<usize>,
+    halves: Vec<Half>,
+}
+
+impl<'a, R: LinalgReal> Divider<'a, R> {
+    /// The left vectors of the rows from `first` on.
+    fn left_rows(&mut self, first: usize, from: usize, to: usize) -> Rows<'_, R> {
+        Rows { numbers: &mut self.left, stride: self.n, first, from, to }
+    }
+
+    fn right_rows(&mut self, first: usize, from: usize, to: usize) -> Rows<'_, R> {
+        Rows { numbers: &mut self.right, stride: self.n, first, from, to }
+    }
+
+    /// Solves a part, and gives its values' rows in ascending order, counted from its start.
+    fn solve(&mut self, start: usize, size: usize) -> Result<Vec<usize>, SvdError> {
+        if size <= LEAF {
+            self.solve_leaf(start, size)?;
+            return Ok(self.ascending(start, size));
+        }
+        let first = size / 2;
+        let second = size - 1 - first;
+        let first_order = self.solve(start, first)?;
+        let second_order = self.solve(start + first + 1, second)?;
+        self.merge(start, first, second, &first_order, &second_order)?;
+        Ok(self.ascending(start, size))
+    }
+
+    fn ascending(&self, start: usize, size: usize) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..size).collect();
+        order.sort_by(|&i, &j| self.d[start + i].total_cmp(&self.d[start + j]));
+        order
+    }
+
+    fn solve_leaf(&mut self, start: usize, size: usize) -> Result<(), SvdError> {
+        let n = self.n;
+        let columns = (size + 1).min(n - start);
+        if !self.left.is_empty() {
+            for i in start..start + size {
+                self.left[i * n + i] = R::one();
+            }
+        }
+        for i in start..start + columns {
+            self.right[i * n + i] = R::one();
+        }
+        iterate(
+            &mut self.d[start..start + size],
+            &mut self.e[start..start + columns - 1],
+            &mut Rows { numbers: &mut self.left, stride: n, first: start, from: start, to: start + size },
+            &mut Rows { numbers: &mut self.right, stride: n, first: start, from: start, to: start + columns },
+        )
+    }
+
+    /// Joins the parts of size `first` and `second` around the row between them.
+    fn merge(
+        &mut self,
+        start: usize,
+        first: usize,
+        second: usize,
+        first_order: &[usize],
+        second_order: &[usize],
+    ) -> Result<(), SvdError> {
+        let n = self.n;
+        let (size, middle) = (first + 1 + second, start + first);
+        let has_extra = start + size < n;
+        let (alpha, beta) = (self.d[middle], self.e[middle]);
+        if !self.left.is_empty() {
+            self.left[middle * n + middle] = R::one();
+        }
+        self.d[middle] = 0.0;
+
+        let mut largest = alpha.abs().max(beta.abs());
+        for x in &self.d[start..start + size] {
+            largest = largest.max(x.abs());
+        }
+        if largest < TINY {
+            return Ok(());
+        }
+
+        // The middle row in the new basis, and the halves' values, all divided by `largest`.
+        let mut z = vec![0.0; size];
+        let mut d = vec![0.0; size];
+        for i in 0..size {
+            let row = (start + i) * n;
+            d[i] = self.d[start + i] / largest;
+            z[i] = if i < first {
+                alpha / largest * self.right[row + middle].to_f64()
+            } else {
+                beta / largest * self.right[row + middle + 1].to_f64()
+            };
+        }
+        // Both halves have a vector for the value zero, unless there is no extra column. Only one can be left.
+        let from_first = alpha / largest * self.right[middle * n + middle].to_f64();
+        let mut middle_half = Half::First;
+        z[first] = from_first;
+        if has_extra {
+            let extra = start + size;
+            let from_second = beta / largest * self.right[extra * n + middle + 1].to_f64();
+            let (c, s, r) = givens(from_first, from_second);
+            self.right_rows(0, start, extra + 1).rotate(middle, extra, c, s);
+            z[first] = r;
+            middle_half = Half::Both;
+        }
+
+        let order = merged(&d, first, first_order, second_order);
+        let deflated = self.deflate(start, first, &mut d, &mut z, &order, middle_half);
+        self.multiply(start, first, size, &d, &z, largest, &deflated)
+    }
+
+    /// Takes out each value whose `z` is negligible, or can be made so by a rotation with a value close to it.
+    fn deflate(
+        &mut self,
+        start: usize,
+        first: usize,
+        d: &mut [f64],
+        z: &mut [f64],
+        order: &[usize],
+        middle_half: Half,
+    ) -> Deflated {
+        let n = self.n;
+        let size = d.len();
+        let end = (start + size + 1).min(n);
+        // The largest number in d, alpha and beta is 1.
+        let tolerance = 8.0 * R::epsilon();
+        let mut halves: Vec<Half> = (0..size).map(|i| if i < first { Half::First } else { Half::Second }).collect();
+        halves[first] = middle_half;
+        if z[first].abs() <= tolerance {
+            z[first] = tolerance;
+        }
+
+        let (mut kept, mut done) = (vec![first], Vec::new());
+        let mut last: Option<usize> = None;
+        for &i in order {
+            if z[i].abs() <= tolerance {
+                done.push(i);
+                continue;
+            }
+            if let Some(j) = last {
+                if d[i] - d[j] <= tolerance {
+                    let (c, s, r) = givens(z[i], z[j]);
+                    z[i] = r;
+                    z[j] = 0.0;
+                    let (low, high) = (i.min(j), i.max(j));
+                    let s = if i < j { s } else { -s };
+                    self.left_rows(start, start, start + size).rotate(low, high, c, s);
+                    self.right_rows(start, start, end).rotate(low, high, c, s);
+                    if halves[i] != halves[j] {
+                        halves[i] = Half::Both;
+                    }
+                    done.push(j);
+                } else {
+                    kept.push(j);
+                }
+            }
+            last = Some(i);
+        }
+        if let Some(j) = last {
+            kept.push(j);
+        }
+        // The first value is zero, and the others have to differ from it.
+        if kept.len() > 1 && d[kept[1]] <= tolerance / 2.0 {
+            d[kept[1]] = tolerance / 2.0;
+        }
+        Deflated { kept, done, halves }
+    }
+
+    /// Solves what is left, and multiplies the vectors.
+    fn multiply(
+        &mut self,
+        start: usize,
+        first: usize,
+        size: usize,
+        d: &[f64],
+        z: &[f64],
+        largest: f64,
+        deflated: &Deflated,
+    ) -> Result<(), SvdError> {
+        let n = self.n;
+        let end = (start + size + 1).min(n);
+        let Deflated { kept, done, halves } = deflated;
+        let count = kept.len();
+
+        let values = self.find_vectors(d, z, kept, halves)?;
+
+        // Rows that are nonzero in the first half, then those in both, then those in the second. The middle one is the
+        // last of the first, or the first of both.
+        let mut grouped = kept.clone();
+        grouped.sort_by_key(|&i| (halves[i], (halves[i] == Half::First) == (i == first)));
+        let in_first = grouped.iter().filter(|&&i| halves[i] != Half::Second).count();
+        let only_first = grouped.iter().filter(|&&i| halves[i] == Half::First).count();
+
+        let done_values: Vec<f64> = done.iter().map(|&i| self.d[start + i]).collect();
+        for i in 0..count {
+            self.d[start + i] = values[i] * largest;
+        }
+        for i in 0..done.len() {
+            self.d[start + count + i] = done_values[i];
+        }
+
+        let middle = start + first;
+        for side in 0..2 {
+            let vectors = if side == 0 { &mut self.left } else { &mut self.right };
+            if vectors.is_empty() {
+                continue;
+            }
+            // The right vectors of the first half have one more column, and those of the second may.
+            let (split, side_end) = if side == 0 { (middle, start + size) } else { (middle + 1, end) };
+            let width = side_end - start;
+            resize(&mut self.gathered, size * width);
+            for (to, &from) in grouped.iter().chain(done).enumerate() {
+                let row = (start + from) * n;
+                self.gathered[to * width..(to + 1) * width].copy_from_slice(&vectors[row + start..row + side_end]);
+            }
+            for i in 0..count {
+                let row = (start + i) * n;
+                vectors[row + start..row + side_end].fill(R::zero());
+            }
+            for i in count..size {
+                let row = (start + i) * n;
+                vectors[row + start..row + side_end].copy_from_slice(&self.gathered[i * width..(i + 1) * width]);
+            }
+
+            let weights = &self.weights[side];
+            let to = &mut vectors[start * n..];
+            let first_width = split - start;
+            let old = &self.gathered;
+            self.space.gemm_add(count, in_first, first_width, weights, count, old, width, &mut to[start..], n);
+            // The middle left vector is a unit vector, in neither half.
+            let place = grouped.iter().position(|&i| i == first).expect("the middle row is always kept");
+            let from = if side == 0 { place } else { only_first };
+            let (weights, old) = (&weights[from..], &old[from * width + first_width..]);
+            let second_width = width - first_width;
+            self.space.gemm_add(count, count - from, second_width, weights, count, old, width, &mut to[split..], n);
+        }
+        Ok(())
+    }
+
+    /// Finds the values and the vectors of the matrix with diagonal `d` and first row `z`, of which it uses the rows in
+    /// `kept`.
+    ///
+    /// `weights` gets a left and a right vector in each row. Their numbers are in the order of the rows' groups.
+    fn find_vectors(&mut self, d: &[f64], z: &[f64], kept: &[usize], halves: &[Half]) -> Result<Vec<f64>, SvdError> {
+        let count = kept.len();
+        let first = kept[0];
+        let mut grouped: Vec<usize> = (0..count).collect();
+        grouped.sort_by_key(|&j| (halves[kept[j]], (halves[kept[j]] == Half::First) == (kept[j] == first)));
+        let places = Places::inverse_of(&grouped);
+
+        let has_left = !self.left.is_empty();
+        let [left_weights, right_weights] = &mut self.weights;
+        resize(left_weights, if has_left { count * count } else { 0 });
+        resize(right_weights, count * count);
+        if count == 1 {
+            if has_left {
+                left_weights[0] = R::one();
+            }
+            right_weights[0] = R::from_f64(1f64.copysign(z[first]));
+            return Ok(vec![z[first].abs()]);
+        }
+
+        let poles: Vec<f64> = kept.iter().map(|&i| d[i]).collect();
+        let squares: Vec<f64> = kept.iter().map(|&i| z[i] * z[i]).collect();
+        let total: f64 = squares.iter().sum();
+        resize(&mut self.gaps, count * count);
+        let gaps = &mut self.gaps[..count * count];
+        let mut values = Vec::with_capacity(count);
+        for i in 0..count {
+            let root = find_root(&poles, &squares, total, i)?;
+            values.push(poles[root.pole] + root.offset);
+            checked::gaps(&poles, poles[root.pole], root.offset, &mut gaps[i * count..(i + 1) * count]);
+        }
+
+        // The numbers z for which the values found are exact. With them, the vectors are orthogonal.
+        let mut products = vec![-1.0; count];
+        for i in 0..count {
+            let row = &gaps[i * count..(i + 1) * count];
+            if i + 1 == count {
+                for j in 0..count {
+                    products[j] *= row[j];
+                }
+            } else {
+                // The factor's sign is always the same, so it is left to the end.
+                checked::multiply_ratios(&mut products[..i + 1], &row[..i + 1], &poles[..i + 1], poles[i + 1]);
+                checked::multiply_ratios(&mut products[i + 1..], &row[i + 1..], &poles[i + 1..], poles[i]);
+            }
+        }
+        for j in 0..count {
+            products[j] = products[j].abs().sqrt().copysign(z[kept[j]]);
+        }
+
+        let (mut u, mut v) = (vec![0.0; count], vec![0.0; count]);
+        for i in 0..count {
+            let row = i * count..(i + 1) * count;
+            let (u_squares, v_squares) = checked::vectors(&products, &gaps[row.clone()], &poles, &mut u, &mut v);
+            if has_left {
+                // The first pole is zero, so it added nothing to the sum.
+                u[0] = -1.0;
+                R::scatter_scaled(&u, 1.0 / (1.0 + u_squares).sqrt(), &places, &mut left_weights[row.clone()]);
+            }
+            R::scatter_scaled(&v, 1.0 / v_squares.sqrt(), &places, &mut right_weights[row]);
+        }
+        Ok(values)
+    }
+}
+
+/// The rows of both halves, by ascending value.
+fn merged(d: &[f64], first: usize, first_order: &[usize], second_order: &[usize]) -> Vec<usize> {
+    let mut order = Vec::with_capacity(d.len());
+    let (mut i, mut j) = (0, 0);
+    while i < first_order.len() || j < second_order.len() {
+        let is_first = j == second_order.len()
+            || i < first_order.len() && d[first_order[i]] <= d[first + 1 + second_order[j]];
+        if is_first {
+            order.push(first_order[i]);
+            i += 1;
+        } else {
+            order.push(first + 1 + second_order[j]);
+            j += 1;
+        }
+    }
+    order
+}
+
+/// Makes a buffer at least this long. What is in it doesn't matter.
+fn resize<R: LinalgReal>(buffer: &mut Vec<R>, length: usize) {
+    if buffer.len() < length {
+        *buffer = vec![R::zero(); length];
+    }
+}

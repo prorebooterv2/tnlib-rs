@@ -1,0 +1,11 @@
+[book]
+title = "tnlib User Guide"
+authors = ["tnlib-rs contributors"]
+language = "en"
+src = "src"
+
+[rust]
+edition = "2024"
+
+[output.html]
+default-theme = "rust"

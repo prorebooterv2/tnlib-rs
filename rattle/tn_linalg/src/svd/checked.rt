@@ -1,0 +1,24 @@
+//! The way into `kernels::secular`: each function checks the lengths that its kernel relies on.
+
+use crate::kernels::secular;
+
+pub fn sums(poles: &[f64], squares: &[f64], shift: f64, mu: f64) -> (f64, f64) {
+    assert!(poles.len() == squares.len());
+    secular::sums(poles, squares, shift, mu)
+}
+
+pub fn gaps(poles: &[f64], shift: f64, mu: f64, gaps: &mut [f64]) {
+    assert!(poles.len() == gaps.len());
+    secular::gaps(poles, shift, mu, gaps);
+}
+
+pub fn multiply_ratios(products: &mut [f64], gaps: &[f64], poles: &[f64], pole: f64) {
+    assert!(products.len() == gaps.len() && gaps.len() == poles.len());
+    secular::multiply_ratios(products, gaps, poles, pole);
+}
+
+pub fn vectors(z: &[f64], gaps: &[f64], poles: &[f64], u: &mut [f64], v: &mut [f64]) -> (f64, f64) {
+    let n = z.len();
+    assert!(gaps.len() == n && poles.len() == n && u.len() == n && v.len() == n);
+    secular::vectors(z, gaps, poles, u, v)
+}

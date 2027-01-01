@@ -1,0 +1,45 @@
+name: CI
+on:
+  push: { branches: [main] }
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with: { components: "rustfmt, clippy" }
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+  bindings:
+    # Build the Python module and run the pytest suite; tenax oracle tests
+    # skip automatically (dev-only local oracle).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: "python/tnlib-py" }
+      - uses: actions/setup-python@v7
+        with: { python-version: "3.12" }
+      - run: pip install maturin numpy pytest
+      - run: cd python/tnlib-py && maturin build --release
+      - run: pip install python/tnlib-py/target/wheels/tnlib-*.whl
+      - run: pytest python/tnlib-py/tests -q
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: EmbarkStudios/cargo-deny-action@v2
+  docs:
+    # Executable user guide: Rust blocks only in CI (the Python doctests need
+    # the tenax oracle venv, which stays local until the remote/CI story).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo install mdbook --version 0.5.4 --locked
+      - run: tools/test_book.sh

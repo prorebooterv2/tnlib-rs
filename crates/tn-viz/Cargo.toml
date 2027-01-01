@@ -1,0 +1,22 @@
+[package]
+name = "tn-viz"
+description = "Interactive visualizer for tnlib tensor-network algorithms (egui)"
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish = false
+
+[[bin]]
+name = "tn-viz"
+path = "src/main.rs"
+
+[dependencies]
+tn-core = { workspace = true }
+tn-alg = { workspace = true }
+tn-linalg = { workspace = true }
+eframe = "0.36"
+egui_plot = "0.37"

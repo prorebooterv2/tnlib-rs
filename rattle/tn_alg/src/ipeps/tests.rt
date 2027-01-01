@@ -1,0 +1,131 @@
+//! The Rust crate's tests, with their tolerances. The heavy one is in `tests/alg_heavy`.
+
+use super::*;
+use crate::ctmrg::{CtmEnv, ProjectorMethod, double_layer};
+use crate::tebd::two_site_gate;
+use crate::testing::in_other_bases;
+
+/// The bond's matrix as an operator with four legs.
+fn gate4(h: &Tensor<f64>) -> Tensor<f64> {
+    h.reshape(&[2, 2, 2, 2]).unwrap()
+}
+
+#[test]
+fn product_state_rotated_energy_is_classical_neel() {
+    // All spins up, after the rotation. Each of the two bonds of a site has the energy −1/4.
+    let su = IpepsSu::<f64>::low_entanglement(1, 2, 0, 0.0, 1).unwrap();
+    let h = heisenberg_rotated_bond();
+    let cfg = CtmConfig { chi: 2, ..Default::default() };
+    let (e, _) = su.ctm_energy(true, &gate4(&h), &cfg).unwrap();
+    assert!((e - (-0.5)).abs() < 1e-10, "e = {e}");
+}
+
+/// Two sites with all singular values, and norm 1, which doesn't depend on how the bond between them is cut.
+fn bond_theta(su: &IpepsSu<f64>, bond: Bond) -> Tensor<f64> {
+    let (first_is_a, leg_1, leg_2) = match bond {
+        Bond::HAb => (true, RIGHT, LEFT),
+        Bond::HBa => (false, RIGHT, LEFT),
+        Bond::VAb => (true, DOWN, UP),
+        Bond::VBa => (false, DOWN, UP),
+    };
+    let first = scale_axis(&su.with_outer_bonds(first_is_a, leg_1).unwrap(), 4, su.values(bond));
+    normalized(&tensordot(&first, &su.with_outer_bonds(!first_is_a, leg_2).unwrap(), &[4], &[4]).unwrap())
+}
+
+#[test]
+fn identity_gate_su_step_preserves_bond_theta() {
+    for bond in SU_CYCLE {
+        let mut su = IpepsSu::<f64>::low_entanglement(2, 2, 0, 0.12, 3).unwrap();
+        let h = heisenberg_rotated_bond();
+        let id_gate = two_site_gate(&h, 0.0).unwrap(); // exp(0)
+        let th0 = bond_theta(&su, bond);
+        su.su_step(bond, &id_gate, 4).unwrap();
+        let th1 = bond_theta(&su, bond);
+        // Both may have the other sign.
+        let d = (&th0 - &th1).norm().min((&th0 + &th1).norm());
+        assert!(d < 1e-10, "identity gate changed θ by {d}");
+    }
+}
+
+#[test]
+fn heisenberg_d2_matches_tenax_fixed_point() {
+    // tenax gives −0.658880204036 for dt = 0.05 and χ = 16.
+    let mut su = IpepsSu::<f64>::low_entanglement(2, 2, 0, 0.1, 7).unwrap();
+    let h = heisenberg_rotated_bond();
+    let gate = two_site_gate(&h, -0.05).unwrap();
+    let (cycles, converged) = su.evolve(&gate, 2, 600, 1e-11).unwrap();
+    println!("SU: {cycles} cycles, converged = {converged}");
+    println!("λ h_AB = {:?}, h_BA = {:?}, v_AB = {:?}, v_BA = {:?}", su.h_ab, su.h_ba, su.v_ab, su.v_ba);
+    assert!(converged, "simple update did not converge");
+
+    let cfg = CtmConfig {
+        chi: 16,
+        max_iter: 400,
+        conv_tol: 1e-10,
+        projector: ProjectorMethod::Svd,
+        ..Default::default()
+    };
+    let (ea, ia) = su.ctm_energy(true, &gate4(&h), &cfg).unwrap();
+    let (eb, ib) = su.ctm_energy(false, &gate4(&h), &cfg).unwrap();
+    println!("e(A) = {ea:.12} ({ia:?})");
+    println!("e(B) = {eb:.12} ({ib:?})");
+    // The simple update here goes to another state than tenax's, with a lower energy, which agrees with that of variPEPS.
+    let tenax = -0.658880204036;
+    let varipeps_ref = -0.6593;
+    assert!((ea - eb).abs() < 1e-6, "sublattice energies differ: {ea} vs {eb}");
+    assert!((ea - tenax).abs() < 5e-4, "e(A) = {ea} vs tenax {tenax} (Δ = {:.2e})", (ea - tenax).abs());
+    assert!((ea - varipeps_ref).abs() < 1e-4, "e(A) = {ea} vs variPEPS ref {varipeps_ref}");
+    let chis = [(2, 1e-2), (4, 1e-8), (8, 1e-10), (16, 5e-12)];
+    // With `Eigh` and χ = 32, which is independent of `Svd`.
+    let cfg = CtmConfig { chi: 32, max_iter: 400, projector: ProjectorMethod::Eigh, ..Default::default() };
+    let reference = su.ctm_energy(true, &gate4(&h), &cfg).unwrap().0;
+    assert_energy_converges_with_chi(&su, reference, &chis);
+
+    // The fifth and the sixth singular value are equal, so χ = 5 cuts between them. In a random basis, nothing singles out
+    // one of the two.
+    let layers = double_layer(&su.physical(true).unwrap()).unwrap();
+    let cfg = CtmConfig { chi: 5, ..Default::default() };
+    for seed in 0..3 {
+        let (env, info) = CtmEnv::converge(&in_other_bases(&layers, seed), &cfg).unwrap();
+        assert!(info.converged, "seed {seed}: {info:?}");
+        assert_eq!(env.c1.shape(), &[5, 5]);
+    }
+}
+
+/// With `Svd`, the energies come closer to `reference` as χ grows, and each is within the given distance of it.
+fn assert_energy_converges_with_chi(su: &IpepsSu<f64>, reference: f64, chis: &[(usize, f64)]) {
+    let h = gate4(&heisenberg_rotated_bond());
+    let mut last = f64::INFINITY;
+    for &(chi, tol) in chis {
+        let cfg = CtmConfig { chi, max_iter: 400, ..Default::default() };
+        let (e, info) = su.ctm_energy(true, &h, &cfg).unwrap();
+        let gap = (e - reference).abs();
+        println!("χ = {chi}: e = {e:.12}, off by {gap:.1e} ({info:?})");
+        assert!(info.converged, "χ = {chi}: {info:?}");
+        assert!(gap < tol && gap < last, "χ = {chi}: {gap:.1e}");
+        last = gap;
+    }
+}
+
+/// For D = 3, the sites aren't symmetric under rotations of the lattice, so this also checks the wiring of the environment's
+/// corners. `tests/alg_heavy` finds the energy to compare with, and has larger χ.
+#[test]
+fn heisenberg_d3_sublattices_agree_near_reference() {
+    let mut su = IpepsSu::<f64>::low_entanglement(3, 2, 0, 0.1, 11).unwrap();
+    let h = heisenberg_rotated_bond();
+    let (cycles, converged) = su.evolve(&two_site_gate(&h, -0.05).unwrap(), 3, 1000, 1e-11).unwrap();
+    println!("SU: {cycles} cycles, λ = {:?}", su.h_ab);
+    assert!(converged, "simple update did not converge");
+    let cfg = CtmConfig { chi: 9, max_iter: 400, conv_tol: 1e-10, ..Default::default() };
+    let (ea, ia) = su.ctm_energy(true, &gate4(&h), &cfg).unwrap();
+    let (eb, ib) = su.ctm_energy(false, &gate4(&h), &cfg).unwrap();
+    println!("e(A) = {ea:.10} ({ia:?})");
+    println!("e(B) = {eb:.10} ({ib:?})");
+    assert!(ia.converged && ib.converged, "A: {ia:?}, B: {ib:?}");
+    assert!((ea - eb).abs() < 1e-8, "sublattice energies differ: {ea} vs {eb}");
+    // variPEPS has −0.6632, and tenax −0.662839.
+    assert!((ea - (-0.6632)).abs() < 1e-4, "e(A) = {ea} vs ref -0.6632");
+    let reference = -0.663196443692;
+    assert_energy_converges_with_chi(&su, reference, &[(4, 1e-3), (6, 1e-6)]);
+    assert!((ea - reference).abs() < 7e-7, "e(A) = {ea} vs {reference}");
+}

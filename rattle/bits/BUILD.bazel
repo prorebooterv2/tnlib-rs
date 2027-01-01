@@ -1,0 +1,13 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "bits",
+    o3 = True,
+    proved = False,
+    whole_program = True,
+    deps = [
+        "//num_complex",
+        "//tn_core",
+        "@rattle//library/std",
+    ],
+)

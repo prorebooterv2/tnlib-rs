@@ -1,0 +1,234 @@
+use super::*;
+use num_complex::Complex64;
+
+fn counting(n: usize) -> Vec<f64> {
+    (0..n).map(|x| x as f64).collect()
+}
+
+#[test]
+fn zeros_ones_full_and_shape_accessors() {
+    let t = Tensor::<f64>::zeros(&[2, 3]);
+    assert_eq!(t.shape(), &[2, 3]);
+    assert_eq!(t.strides(), &[3, 1]);
+    assert_eq!(t.ndim(), 2);
+    assert_eq!(t.len(), 6);
+    assert_eq!(t.get(&[1, 2]), Some(0.0));
+    let o = Tensor::<Complex64>::ones(&[2]);
+    assert_eq!(o.get(&[0]), Some(Complex64::new(1.0, 0.0)));
+    let f = Tensor::<f32>::full(&[2, 2], 7.0);
+    assert_eq!(f.get(&[1, 1]), Some(7.0));
+}
+
+#[test]
+fn from_vec_row_major_and_length_check() {
+    let t = Tensor::from_vec(vec![1.0f64, 2.0, 3.0, 4.0, 5.0, 6.0], &[2, 3]).unwrap();
+    assert_eq!(t.get(&[0, 0]), Some(1.0));
+    assert_eq!(t.get(&[0, 2]), Some(3.0));
+    assert_eq!(t.get(&[1, 0]), Some(4.0));
+    assert_eq!(
+        Tensor::from_vec(vec![1.0f64], &[2, 3]).unwrap_err(),
+        TnError::LengthMismatch { expected: 6, got: 1 }
+    );
+}
+
+#[test]
+fn get_rejects_bad_rank_and_out_of_bounds() {
+    let t = Tensor::<f64>::zeros(&[2, 3]);
+    assert_eq!(t.get(&[1]), None);
+    assert_eq!(t.get(&[2, 0]), None);
+}
+
+#[test]
+fn rank0_scalar_tensor() {
+    let s = Tensor::scalar(4.5f64);
+    assert_eq!(s.ndim(), 0);
+    assert_eq!(s.len(), 1);
+    assert_eq!(s.get(&[]), Some(4.5));
+}
+
+#[test]
+fn clone_shares_write_unshares() {
+    let a = Tensor::from_vec(vec![1.0f64, 2.0], &[2]).unwrap();
+    let mut b = a.clone();
+    assert_eq!(a.buf_ptr(), b.buf_ptr());
+    b.set(&[0], 9.0).unwrap();
+    assert_ne!(a.buf_ptr(), b.buf_ptr());
+    assert_eq!(a.get(&[0]), Some(1.0));
+    assert_eq!(b.get(&[0]), Some(9.0));
+}
+
+#[test]
+fn fill_overwrites_all_elements() {
+    let mut t = Tensor::<f32>::zeros(&[2, 2]);
+    t.fill(3.0);
+    assert_eq!(t.get(&[1, 0]), Some(3.0));
+}
+
+#[test]
+fn permute_swaps_axes_metadata_only() {
+    let t = Tensor::from_vec(counting(6), &[2, 3]).unwrap();
+    let p = t.permute(&[1, 0]).unwrap();
+    assert_eq!(p.shape(), &[3, 2]);
+    assert_eq!(p.get(&[2, 1]), Some(5.0));
+    assert_eq!(p.buf_ptr(), t.buf_ptr());
+    assert!(!p.is_contiguous());
+    let c = p.contiguous();
+    assert!(c.is_contiguous());
+    assert_eq!(c.iter_logical().collect::<Vec<_>>(), vec![0.0, 3.0, 1.0, 4.0, 2.0, 5.0]);
+}
+
+#[test]
+fn permute_rejects_invalid_axes() {
+    let t = Tensor::<f64>::zeros(&[2, 3]);
+    assert!(t.permute(&[0, 0]).is_err());
+    assert!(t.permute(&[0]).is_err());
+    assert!(t.permute(&[0, 2]).is_err());
+}
+
+/// A shape of 1 to 4 axes of 1 to 3 elements, and a permutation of them.
+fn random_view(rng: &mut Rng) -> (Vec<usize>, Vec<usize>) {
+    let ndim = 1 + rng.below(4);
+    let shape: Vec<usize> = (0..ndim).map(|_| 1 + rng.below(3)).collect();
+    let mut perm: Vec<usize> = (0..ndim).collect();
+    for i in (1..ndim).rev() {
+        perm.swap(i, rng.below(i + 1));
+    }
+    (shape, perm)
+}
+
+/// The Rust test draws 256 cases by proptest, with other random numbers.
+#[test]
+fn permute_then_inverse_is_identity() {
+    let mut rng = Rng::seed_from_u64(1);
+    for _ in 0..256 {
+        let (shape, perm) = random_view(&mut rng);
+        let t = Tensor::from_vec(counting(count(&shape)), &shape).unwrap();
+        let mut inv = vec![0usize; perm.len()];
+        for i in 0..perm.len() {
+            inv[perm[i]] = i;
+        }
+        let round = t.permute(&perm).unwrap().permute(&inv).unwrap();
+        assert_eq!(round.shape(), t.shape());
+        assert!(round.iter_logical().eq(t.iter_logical()));
+    }
+}
+
+#[test]
+fn reshape_contiguous_is_view_and_preserves_order() {
+    let t = Tensor::from_vec(counting(6), &[2, 3]).unwrap();
+    let r = t.reshape(&[3, 2]).unwrap();
+    assert_eq!(r.buf_ptr(), t.buf_ptr());
+    assert_eq!(r.get(&[1, 1]), Some(3.0));
+    assert!(t.reshape(&[4]).is_err());
+}
+
+#[test]
+fn reshape_of_permuted_materializes_logical_order() {
+    let t = Tensor::from_vec(counting(6), &[2, 3]).unwrap();
+    let r = t.permute(&[1, 0]).unwrap().reshape(&[6]).unwrap();
+    assert_eq!(r.iter_logical().collect::<Vec<_>>(), vec![0.0, 3.0, 1.0, 4.0, 2.0, 5.0]);
+}
+
+#[test]
+fn add_mul_scale_conj_norm() {
+    let a = Tensor::from_vec(vec![1.0f64, 2.0], &[2]).unwrap();
+    let b = Tensor::from_vec(vec![10.0f64, 20.0], &[2]).unwrap();
+    assert_eq!((&a + &b).iter_logical().collect::<Vec<_>>(), vec![11.0, 22.0]);
+    assert_eq!((&a * &b).iter_logical().collect::<Vec<_>>(), vec![10.0, 40.0]);
+    assert_eq!((&b - &a).iter_logical().collect::<Vec<_>>(), vec![9.0, 18.0]);
+    assert_eq!(a.scale(3.0).iter_logical().collect::<Vec<_>>(), vec![3.0, 6.0]);
+    assert_eq!((-&a).sum(), -3.0);
+    let z = Tensor::from_vec(vec![Complex64::new(3.0, 4.0)], &[1]).unwrap();
+    assert_eq!(z.conj().get(&[0]), Some(Complex64::new(3.0, -4.0)));
+    assert!((z.norm() - 5.0).abs() < 1e-12);
+    let bad = Tensor::<f64>::zeros(&[3]);
+    assert!(a.zip_map(&bad, |x, y| x + y).is_err());
+}
+
+#[test]
+fn elementwise_respects_views() {
+    let t = Tensor::from_vec(counting(6), &[2, 3]).unwrap();
+    let p = t.permute(&[1, 0]).unwrap();
+    let s = p.zip_map(&p, |x, y| x + y).unwrap();
+    assert_eq!(s.get(&[2, 1]), Some(10.0));
+}
+
+#[test]
+fn rng_is_seed_deterministic_and_type_correct() {
+    let a = Tensor::<f64>::rand_normal(&[4, 4], 7);
+    let b = Tensor::<f64>::rand_normal(&[4, 4], 7);
+    let c = Tensor::<f64>::rand_normal(&[4, 4], 8);
+    assert!(a.iter_logical().eq(b.iter_logical()));
+    assert!(!a.iter_logical().eq(c.iter_logical()));
+    let u = Tensor::<f32>::rand_uniform(&[8], 1);
+    assert!(u.iter_logical().all(|x| (0.0..1.0).contains(&x)));
+    let z = Tensor::<Complex64>::rand_normal(&[8], 1);
+    assert!(z.iter_logical().any(|x| x.im != 0.0));
+}
+
+// The rest isn't in the Rust crate.
+
+/// `contiguous` has a faster way through a view than `iter_logical`.
+#[test]
+fn contiguous_agrees_with_iter_logical() {
+    let mut rng = Rng::seed_from_u64(2);
+    for _ in 0..500 {
+        let (mut shape, perm) = random_view(&mut rng);
+        for d in &mut shape {
+            *d = rng.below(20) + rng.below(2);
+        }
+        let t = Tensor::from_vec(counting(count(&shape)), &shape).unwrap();
+        let view = t.permute(&perm).unwrap();
+        let copy = view.contiguous();
+        assert_eq!(copy.shape(), view.shape());
+        assert!(copy.iter_logical().eq(view.iter_logical()));
+        let mut index = vec![0; shape.len()];
+        for x in view.iter_logical() {
+            assert_eq!(view.get(&index), Some(x));
+            for i in (0..shape.len()).rev() {
+                index[i] += 1;
+                if index[i] < view.shape()[i] {
+                    break;
+                }
+                index[i] = 0;
+            }
+        }
+    }
+}
+
+#[test]
+fn normal_numbers_have_mean_0_and_variance_1() {
+    let t = Tensor::<f64>::rand_normal(&[100000], 3);
+    assert!((t.sum() / 100000.0).abs() < 0.02);
+    assert!((t.norm() * t.norm() / 100000.0 - 1.0).abs() < 0.02);
+}
+
+/// The product of these sizes is 0 or 4 if it wraps around.
+#[test]
+fn sizes_whose_product_overflows_are_errors() {
+    let t = Tensor::<f64>::zeros(&[4]);
+    assert!(t.reshape(&[1 << 32, 1 << 32, 4]).is_err());
+    assert!(t.reshape(&[(1 << 62) + 1, 4]).is_err());
+    assert!(Tensor::<f64>::from_vec(vec![], &[1 << 32, 1 << 32]).is_err());
+    assert!(Tensor::<f64>::from_vec(vec![1.0; 4], &[(1 << 62) + 1, 4]).is_err());
+}
+
+#[test]
+fn empty_tensors_work_at_any_size() {
+    let t = Tensor::<f64>::from_vec(vec![], &[1 << 40, 0, 1 << 40]).unwrap();
+    assert_eq!(t.get(&[1 << 39, 0, 1 << 39]), None);
+    assert_eq!(t.permute(&[2, 1, 0]).unwrap().contiguous().len(), 0);
+    assert_eq!(t.reshape(&[0]).unwrap().iter_logical().count(), 0);
+}
+
+#[test]
+#[should_panic(expected = "is too large")]
+fn a_full_tensor_whose_size_overflows_panics() {
+    Tensor::<f64>::zeros(&[1 << 32, 1 << 32]);
+}
+
+#[test]
+#[should_panic(expected = "shape mismatch")]
+fn a_sum_of_different_shapes_panics() {
+    let _ = &Tensor::<f64>::zeros(&[2]) + &Tensor::<f64>::zeros(&[3]);
+}

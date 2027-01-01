@@ -1,0 +1,245 @@
+//! The reduction to a matrix with zeros below its subdiagonal, by reflectors on both sides.
+//!
+//! It is that of LAPACK's `zgehrd`, whose license COPYING.LAPACK has. In a block, `A (1 - V T Vᴴ)` is `A - Y Vᴴ` with `Y = A V T`, and the updates of what
+//! is right of the block are put off until its end.
+
+use crate::numbers::{Factor, Number, Numbers, View, ViewMut, Workspace};
+use crate::numbers::{axpy, columns_axpy, columns_dot, gemm_add, transpose};
+use crate::reflect::{Block, reflect, reflect_columns};
+use crate::scalar::LinalgReal;
+use crate::threads::{LARGE, LEAST_PASS, PARTS, Team, lock, threads_for};
+use std::sync::Mutex;
+
+/// Columns that are reduced before the rest of the matrix is updated.
+const BLOCK: usize = 24;
+/// What is left of this size is reduced one column at a time.
+const SMALL: usize = 64;
+
+pub struct Reduced<R> {
+    /// The numbers below the diagonal, one fewer. They are real.
+    pub below: Vec<R>,
+    pub taus: Vec<Number<R>>,
+}
+
+/// Reduces `a`, whose columns are contiguous. Its column `k` gets reflector `k`, from row `k + 1` on.
+pub fn reduce<R: LinalgReal>(n: usize, a: &mut Numbers<R>, space: &mut Workspace<R>) -> Reduced<R> {
+    let mut reduced = Reduced { below: vec![R::zero(); n - 1], taus: vec![Number::real(R::zero()); n - 1] };
+    let mut start = 0;
+    if n > SMALL {
+        let mut panel = Panel::new(n);
+        while n - start > SMALL {
+            panel.reduce(start, a, &mut reduced, space);
+            start += BLOCK;
+        }
+    }
+    let mut work = Numbers::zeros(n, true);
+    for k in start..n - 1 {
+        let (mut done, mut rest) = a.split_at_mut((k + 1) * n);
+        let mut v = done.tail_mut(k * n + k + 1);
+        let (value, tau) = reflect(&mut v);
+        reduced.below[k] = value;
+        reduced.taus[k] = tau;
+        reflect_columns(v.view(), tau.conj(), &mut rest.tail_mut(k + 1), n, n - k - 1);
+        reflect_rows(v.view(), tau, &mut rest, n, n, &mut work);
+    }
+    reduced
+}
+
+/// Multiplies a matrix of `rows` by `v.len()` by the reflector `1 - tau v vᴴ` on the right. `work` has room for a column.
+pub fn reflect_rows<R: LinalgReal>(
+    v: View<R>,
+    tau: Number<R>,
+    a: &mut ViewMut<R>,
+    stride: usize,
+    rows: usize,
+    work: &mut Numbers<R>,
+) {
+    let mut product = work.range_mut(0, rows);
+    product.clear();
+    columns_axpy(a.view(), stride, v, &mut product);
+    for j in 0..v.len() {
+        let factor = (tau * v.get(j).conj()).scale(-R::one());
+        axpy(product.view(), factor, &mut a.range_mut(j * stride, j * stride + rows));
+    }
+}
+
+/// Some of the columns right of a block, for the product of all of them with a vector. Each part has its own copy of what it
+/// needs and finds, so that no thread writes to what another one reads.
+struct Part<R> {
+    from: usize,
+    to: usize,
+    x: Numbers<R>,
+    y: Numbers<R>,
+}
+
+/// The buffers for a block. Each matrix has a column of up to `n` numbers for each of the block's.
+struct Panel<R> {
+    n: usize,
+    /// V, with zeros above each 1.
+    v: Numbers<R>,
+    /// The rows of Y below the block's first one.
+    y: Factor<R>,
+    t: Numbers<R>,
+    /// The negated conjugate of V, row by row.
+    v_rows: Numbers<R>,
+    block: Block<R>,
+}
+
+impl<R: LinalgReal> Panel<R> {
+    fn new(n: usize) -> Self {
+        Panel {
+            n,
+            v: Numbers::zeros(n * BLOCK, true),
+            y: Factor::zeros(n * BLOCK, true),
+            t: Numbers::zeros(BLOCK * BLOCK, true),
+            v_rows: Numbers::zeros(n * BLOCK, true),
+            block: Block::new(n, BLOCK, n, true),
+        }
+    }
+
+    /// Reduces `BLOCK` columns from `start` on, and updates the rest of the matrix.
+    fn reduce(&mut self, start: usize, a: &mut Numbers<R>, reduced: &mut Reduced<R>, space: &mut Workspace<R>) {
+        let n = self.n;
+        let (top, end) = (start + 1, start + BLOCK);
+        let length = n - top;
+        let (mut own, rest) = a.split_at_mut(end * n);
+        let rest = rest.view();
+        if n - end < LARGE {
+            self.reduce_own(start, &mut own, rest, &[], &|| (), reduced);
+        } else {
+            // The parts depend only on the sizes, so that the rounding does too.
+            let width = (n - end).div_ceil(PARTS).next_multiple_of(4);
+            let part = |from: usize| Part {
+                from,
+                to: (from + width).min(n - end),
+                x: Numbers::zeros(width.min(n - end - from), true),
+                y: Numbers::zeros(length, true),
+            };
+            let parts: Vec<Mutex<Part<R>>> =
+                (0..n - end).step_by(width).map(|from| Mutex::new(part(from))).collect();
+            let work = |part: &mut Part<R>| {
+                part.y.view_mut().clear();
+                let columns = rest.range(part.from * n + top, part.to * n);
+                columns_axpy(columns, n, part.x.view(), &mut part.y.view_mut());
+            };
+            let threads = threads_for(space.threads, (n - end) * length, LEAST_PASS);
+            Team::lead(threads, &parts, &work, |team| {
+                self.reduce_own(start, &mut own, rest, &parts, &|| team.run(), reduced);
+            });
+        }
+
+        self.y.update(length * BLOCK);
+        let mut v_rows = self.v_rows.range_mut(0, length * BLOCK);
+        transpose(BLOCK, length, self.v.range(0, length * BLOCK), length, &mut v_rows, BLOCK);
+        v_rows.conjugate();
+        v_rows.negate();
+
+        // From the right: the rows below `start` in the columns from `end` on, and then the rows up to `start`.
+        let left = n - end;
+        let after = v_rows.view().tail((BLOCK - 1) * BLOCK);
+        gemm_add(left, BLOCK, length, after, BLOCK, &self.y, 0, length, &mut a.tail_mut(end * n + top), n, space);
+        self.multiply_top(top, length, a, space);
+        // From the left.
+        self.block.load(a.view(), n, start, top, &reduced.taus[start..end], space);
+        self.block.apply(true, left, &mut a.tail_mut(end * n + top), n, space);
+    }
+
+    /// Reduces the block's own columns, which end those in `own`, and finds V, T and Y. `rest` has the other columns.
+    ///
+    /// If there are `parts`, they have the columns of `rest` between them, and `run` does the work of all of them.
+    fn reduce_own(
+        &mut self,
+        start: usize,
+        own: &mut ViewMut<R>,
+        rest: View<R>,
+        parts: &[Mutex<Part<R>>],
+        run: &dyn Fn(),
+        reduced: &mut Reduced<R>,
+    ) {
+        let n = self.n;
+        let top = start + 1;
+        let length = n - top;
+        let mut products = Numbers::zeros(BLOCK, true);
+        let mut more = Numbers::zeros(BLOCK, true);
+        for i in 0..BLOCK {
+            let k = start + i;
+            let (mut done, after) = own.split_at_mut((k + 1) * n);
+            let mut column = done.tail_mut(k * n + top);
+            let (mut products, mut more) = (products.range_mut(0, i), more.range_mut(0, i));
+            if i > 0 {
+                // Bring the column up to date: subtract Y Vᴴ, and multiply by 1 - V Tᴴ Vᴴ.
+                for l in 0..i {
+                    products.set(l, self.v.view().get(l * length + i - 1).conj().scale(-R::one()));
+                }
+                columns_axpy(self.y.numbers.view(), length, products.view(), &mut column);
+                columns_dot(self.v.view(), length, column.view(), &mut products);
+                columns_dot(self.t.view(), BLOCK, products.view(), &mut more);
+                more.negate();
+                columns_axpy(self.v.view(), length, more.view(), &mut column);
+            }
+            let mut x = column.tail_mut(i);
+            let (value, tau) = reflect(&mut x);
+            reduced.below[k] = value;
+            reduced.taus[k] = tau;
+            let mut v = self.v.range_mut(i * length, (i + 1) * length);
+            v.range_mut(0, i).clear();
+            v.tail_mut(i).copy_from(x.view());
+
+            // The next columns of Y and T.
+            let (y_done, mut y) = self.y.numbers.split_at_mut(i * length);
+            let mut y = y.range_mut(0, length);
+            y.clear();
+            let in_block = BLOCK - i - 1;
+            if in_block > 0 {
+                columns_axpy(after.view().tail(top), n, x.view().range(0, in_block), &mut y);
+            }
+            if parts.is_empty() {
+                columns_axpy(rest.tail(top), n, x.view().tail(in_block), &mut y);
+            }
+            for part in parts {
+                let mut part = lock(part);
+                let (from, to) = (part.from, part.to);
+                part.x.view_mut().copy_from(x.view().range(in_block + from, in_block + to));
+            }
+            run();
+            for part in parts {
+                axpy(lock(part).y.view(), Number::real(R::one()), &mut y);
+            }
+            let mut t = self.t.range_mut(i * BLOCK, (i + 1) * BLOCK);
+            t.clear();
+            t.set(i, tau);
+            if i > 0 {
+                columns_dot(self.v.view(), length, self.v.range(i * length, (i + 1) * length), &mut products);
+                products.negate();
+                columns_axpy(y_done.view(), length, products.view(), &mut y);
+                products.scale(tau);
+                let (t_done, mut t) = self.t.split_at_mut(i * BLOCK);
+                columns_axpy(t_done.view(), BLOCK, products.view(), &mut t.range_mut(0, i));
+            }
+            y.scale(tau);
+        }
+    }
+
+    /// Multiplies the first `top` rows by `1 - V T Vᴴ` on the right. All are transposed here, since A's columns are
+    /// contiguous.
+    fn multiply_top(&mut self, top: usize, length: usize, a: &mut Numbers<R>, space: &mut Workspace<R>) {
+        let n = self.n;
+        // The block's own columns still have reflectors, so this copies the rows.
+        let mut rows = Factor::zeros(length * top, true);
+        for j in 0..length {
+            let from = (top + j) * n;
+            rows.numbers.range_mut(j * top, (j + 1) * top).copy_from(a.range(from, from + top));
+        }
+        rows.update(length * top);
+        let mut products = Factor::zeros(BLOCK * top, true);
+        let v = self.v.range(0, BLOCK * length);
+        gemm_add(BLOCK, length, top, v, length, &rows, 0, top, &mut products.numbers.view_mut(), top, space);
+        products.update(BLOCK * top);
+        let mut more = Factor::zeros(BLOCK * top, true);
+        let t = self.t.view();
+        gemm_add(BLOCK, BLOCK, top, t, BLOCK, &products, 0, top, &mut more.numbers.view_mut(), top, space);
+        more.update(BLOCK * top);
+        let v_rows = self.v_rows.range(0, length * BLOCK);
+        gemm_add(length, BLOCK, top, v_rows, BLOCK, &more, 0, top, &mut a.tail_mut(top * n), n, space);
+    }
+}

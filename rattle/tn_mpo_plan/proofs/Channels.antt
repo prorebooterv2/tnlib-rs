@@ -1,0 +1,267 @@
+-- The channels: terms that share one don't overlap, and there are as many as terms cross some site.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.tn_mpo_plan.crate.proofs.Paths use IsTwo, each-append, each-map
+from Rattle.tn_mpo_plan.specs use crossing, most_crossing
+from Rattle.tn_mpo_plan.specs.Routes use
+    AllApart, Apart, Assigned, Each, Rising, in_use, spans_of, term_of, used
+from Rattle.tn_mpo_plan.types use Route, Span, Term
+from native.Bool use leb, ltb
+from native.List use
+    get_or, get_or-append, get_or-append_right, get_or-set-ne, get_or-set_same, length,
+    length-append, length-set, set
+from std.Bool use cond, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+used-yes : (site ending : ℕ) → site < ending → used site ending ≡ 1
+used-yes site ending more = grind
+
+used-no : (site ending : ℕ) → ending ≤ site → used site ending ≡ 0
+used-no site ending less = grind
+
+in_use-most : (site : ℕ) (free : List ℕ) → in_use site free ≤ length free
+in_use-most _ [] = omega
+in_use-most site (ending ∷ rest) = let h = in_use-most site rest in grind
+
+in_use-append : (site : ℕ) (free : List ℕ) (ending : ℕ)
+    → in_use site (free ++ [ ending ]) ≡ in_use site free + used site ending
+in_use-append _ [] _ = omega
+in_use-append site (it ∷ rest) ending = omega (in_use-append site rest ending)
+
+in_use-set : (site : ℕ) (free : List ℕ) (channel ending : ℕ)
+    → channel < length free
+    → in_use site (set free channel ending) + used site (get_or free channel 0)
+      ≡ in_use site free + used site ending
+in_use-set _ [] _ _ small = absurd omega
+in_use-set site (it ∷ rest) zero ending small = omega
+in_use-set site (it ∷ rest) (suc channel) ending small =
+    omega (in_use-set site rest channel ending omega)
+
+in_use-all : (site : ℕ) (free : List ℕ)
+    → ((i : ℕ) → i < length free → site < get_or free i 0)
+    → in_use site free ≡ length free
+in_use-all _ [] _ = refl
+in_use-all site (it ∷ rest) all =
+    omega (in_use-all site rest λ i small. all (suc i) omega, used-yes site it (all 0 omega))
+
+crosses : (site : ℕ) → Span → ℕ
+crosses site span = cond (leb span.first site && ltb site span.last) 1 0
+
+crosses-used :
+    (site : ℕ) (span : Span) → span.first ≤ site → crosses site span ≡ used site span.last
+unfolding crosses
+crosses-used site span before = grind
+
+crosses-no : (site : ℕ) (span : Span) → site < span.first → crosses site span ≡ 0
+unfolding crosses
+crosses-no site span later = grind
+
+crossing-append : (site : ℕ) (routes : List Route) (route : Route)
+    → crossing site (spans_of (routes ++ [ route ]))
+      ≡ crossing site (spans_of routes) + crosses site route.span
+unfolding crosses
+crossing-append _ [] _ = omega
+crossing-append site (it ∷ rest) route = omega (crossing-append site rest route)
+
+pub none-assigned : Assigned [] []
+none-assigned = record {
+  apart = tt;
+  below = tt;
+  over = tt;
+  held = λ _ _. refl;
+  most = λ _. omega;
+  least = inl refl;
+}
+
+apart-append : (routes : List Route) (route : Route)
+    → AllApart routes
+    → Each (λ it. Apart it route) routes
+    → AllApart (routes ++ [ route ])
+apart-append [] _ _ _ = (tt, tt)
+apart-append (it ∷ rest) route apart new =
+    (each-append rest [ route ] apart.0 (new.0, tt), apart-append rest route apart.1 new.1)
+
+each-both : {P Q R : Route → Type 0} (routes : List Route)
+    → ((route : Route) → P route → Q route → R route)
+    → Each P routes
+    → Each Q routes
+    → Each R routes
+each-both [] _ _ _ = tt
+each-both (it ∷ rest) turn one other = (turn it one.0 other.0, each-both rest turn one.1 other.1)
+
+each-first : (routes : List Route) (route : Route) {P : Route → Type 0}
+    → Each P (routes ++ [ route ])
+    → Each P routes × P route
+each-first [] _ all = (tt, all.0)
+each-first (it ∷ rest) route all =
+    let more = each-first rest route all.1 in ((all.0, more.0), more.1)
+
+pub reuse : (routes : List Route) (free : List ℕ) (route : Route)
+    → Assigned routes free
+    → IsTwo route
+    → Each (λ it. it.span.first ≤ route.span.first) routes
+    → route.channel < length free
+    → get_or free route.channel 0 ≤ route.span.first
+    → Assigned (routes ++ [ route ]) (set free route.channel route.span.last)
+reuse routes free route old two sorted small is_free =
+    let ending : ℕ = route.span.last in
+    let next : List ℕ = set free route.channel ending in
+    let long : length next ≡ length free = length-set free route.channel ending in
+    let same : get_or next route.channel 0 ≡ ending =
+      get_or-set_same free route.channel ending 0 small in
+    let held : (site : ℕ)
+        → Each (λ it. it.span.first ≤ site) (routes ++ [ route ])
+        → crossing site (spans_of (routes ++ [ route ])) ≡ in_use site next =
+      λ site before.
+        let parts = each-first routes route {P = λ it. it.span.first ≤ site} before in
+        let from : route.span.first ≤ site = parts.1 in
+        omega (crossing-append site routes route, old.held site parts.0,
+          crosses-used site route.span from, in_use-set site free route.channel ending small,
+          used-no site (get_or free route.channel 0) omega) in
+    record {
+      apart =
+          apart-append routes route old.apart
+            (each-map routes (λ it last same_channel. inl (through it last same_channel)) old.over);
+      below =
+          each-append routes [ route ]
+            (each-map routes (λ it less. subst (λ n. it.channel < n) (sym long) less) old.below)
+            (subst (λ n. route.channel < n) (sym long) small, tt);
+      over =
+          each-append routes [ route ]
+            (each-map routes (λ it last. later it last (same_or_not route.channel it.channel))
+              old.over)
+            (omega same, tt);
+      held = held;
+      most = λ site.
+          let cases : (route.span.first ≤ site) ⊎ (site < route.span.first) = omega in
+          elim cases [
+            | inl from ↦
+                let all : Each (λ it. it.span.first ≤ site) (routes ++ [ route ]) =
+                  each-append routes [ route ] (each-map routes (λ it less. omega) sorted)
+                    (from, tt) in
+                omega (held site all, in_use-most site next)
+            | inr before ↦ omega (crossing-append site routes route,
+                crosses-no site route.span before, old.most site, long)
+          ];
+      least = elim old.least [
+        | inl none ↦ absurd omega
+        | inr some ↦ inr (some.0, omega (some.1, long, crossing-append some.0 routes route))
+      ];
+    }
+  where
+    through : (it : Route)
+        → it.span.last ≤ get_or free it.channel 0
+        → it.channel ≡ route.channel
+        → it.span.last ≤ route.span.first
+    through it last same = let h = ap (λ c. get_or free c 0) same in omega
+
+    same_or_not : (a b : ℕ) → (a ≡ b) ⊎ (a ≢ b)
+    same_or_not a b =
+        let cases : (a < b) ⊎ ((b < a) ⊎ (a ≡ b)) = omega in
+        elim cases [
+          | inl less ↦ inr λ same. absurd omega
+          | inr rest ↦ elim rest [ inl more ↦ inr λ same. absurd omega | inr same ↦ inl same ]
+        ]
+
+    later : (it : Route)
+        → it.span.last ≤ get_or free it.channel 0
+        → (route.channel ≡ it.channel) ⊎ (route.channel ≢ it.channel)
+        → it.span.last ≤ get_or (set free route.channel route.span.last) it.channel 0
+    later it last (inl same) =
+        let one : it.span.last ≤ route.span.first = through it last (sym same) in
+        let here : get_or (set free route.channel route.span.last) it.channel 0 ≡ route.span.last =
+          ap (λ c. get_or (set free route.channel route.span.last) c 0) (sym same)
+          ∙ get_or-set_same free route.channel route.span.last 0 small in
+        omega
+    later it last (inr other) =
+        let there = get_or-set-ne free route.channel it.channel route.span.last 0 other in omega
+
+pub fresh : (routes : List Route) (free : List ℕ) (route : Route)
+    → Assigned routes free
+    → IsTwo route
+    → Each (λ it. it.span.first ≤ route.span.first) routes
+    → route.channel ≡ length free
+    → ((i : ℕ) → i < length free → route.span.first < get_or free i 0)
+    → Assigned (routes ++ [ route ]) (free ++ [ route.span.last ])
+fresh routes free route old two sorted new busy =
+    let ending : ℕ = route.span.last in
+    let next : List ℕ = free ++ [ ending ] in
+    let long : length next ≡ length free + 1 = length-append free [ ending ] in
+    let held : (site : ℕ)
+        → Each (λ it. it.span.first ≤ site) (routes ++ [ route ])
+        → crossing site (spans_of (routes ++ [ route ])) ≡ in_use site next =
+      λ site before.
+        let parts = each-first routes route {P = λ it. it.span.first ≤ site} before in
+        omega (crossing-append site routes route, old.held site parts.0,
+          crosses-used site route.span parts.1, in_use-append site free ending) in
+    record {
+      apart =
+          apart-append routes route old.apart
+            (each-map routes (λ it less same_channel. absurd omega) old.below);
+      below =
+          each-append routes [ route ] (each-map routes (λ it less. omega) old.below) (omega, tt);
+      over =
+          each-append routes [ route ]
+            (each-both routes
+              (λ it less last. let h = get_or-append free [ ending ] 0 it.channel less in omega)
+              old.below old.over)
+            (last_is route.channel new, tt);
+      held = held;
+      most = λ site.
+          let cases : (route.span.first ≤ site) ⊎ (site < route.span.first) = omega in
+          elim cases [
+            | inl from ↦
+                let all : Each (λ it. it.span.first ≤ site) (routes ++ [ route ]) =
+                  each-append routes [ route ] (each-map routes (λ it less. omega) sorted)
+                    (from, tt) in
+                omega (held site all, in_use-most site next)
+            | inr before ↦ omega (crossing-append site routes route,
+                crosses-no site route.span before, old.most site, long)
+          ];
+      least = inr (route.span.first,
+          omega (crossing-append route.span.first routes route, old.held route.span.first sorted,
+            in_use-all route.span.first free busy, crosses-used route.span.first route.span omega,
+            used-yes route.span.first ending two, long));
+    }
+  where
+    last_is : (channel : ℕ)
+        → channel ≡ length free
+        → route.span.last ≤ get_or (free ++ [ route.span.last ]) channel 0
+    last_is channel at =
+        let h = get_or-append_right free [ route.span.last ] 0 channel omega in
+        let zeroth : get_or [ route.span.last ] (channel - length free) 0 ≡ route.span.last =
+          ap (λ i. get_or [ route.span.last ] i 0) let e : channel - length free ≡ 0 = omega in e in
+        omega
+
+-- The terms before one in a list that rises.
+pub before-it : (routes : List Route) (term : Term) (rest : List Term)
+    → Rising (map term_of routes ++ (term ∷ rest))
+    → Each (λ it. it.span.first ≤ term.span.first) routes
+before-it [] _ _ _ = tt
+before-it (it ∷ routes) term rest rising =
+    (reach routes rising.0, before-it routes term rest rising.1)
+  where
+    reach : (more : List Route)
+        → Each (λ later. it.span.first ≤ later.span.first) (map term_of more ++ (term ∷ rest))
+        → it.span.first ≤ term.span.first
+    reach [] all = all.0
+    reach (_ ∷ more) all = reach more all.1
+
+pub at-most : (sites : ℕ) (spans : List Span) (bound : ℕ)
+    → ((site : ℕ) → crossing site spans ≤ bound)
+    → most_crossing sites spans ≤ bound
+at-most zero _ _ _ = omega
+at-most (suc site) spans bound all =
+    let h = at-most site spans bound all in let g = all site in grind
+
+pub at-least : (sites : ℕ) (spans : List Span) (site : ℕ)
+    → site < sites
+    → crossing site spans ≤ most_crossing sites spans
+at-least zero _ _ less = absurd omega
+at-least (suc last) spans site less =
+    let cases : (site < last) ⊎ (site ≡ last) = omega in
+    elim cases [
+      | inl before ↦ let h = at-least last spans site before in grind
+      | inr same ↦ let h = ap (λ it. crossing it spans) same in grind
+    ]

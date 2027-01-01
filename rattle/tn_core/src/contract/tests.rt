@@ -1,0 +1,182 @@
+use super::*;
+
+#[test]
+fn matmul_small_f64_exact() {
+    // [[1,2],[3,4],[5,6]] · [[1,10],[100,1000]]
+    let a = Tensor::from_vec(vec![1.0f64, 2.0, 3.0, 4.0, 5.0, 6.0], &[3, 2]).unwrap();
+    let b = Tensor::from_vec(vec![1.0f64, 10.0, 100.0, 1000.0], &[2, 2]).unwrap();
+    let c = matmul(&a, &b).unwrap();
+    assert_eq!(c.shape(), &[3, 2]);
+    assert_eq!(c.iter_logical().collect::<Vec<_>>(), vec![201.0, 2010.0, 403.0, 4030.0, 605.0, 6050.0]);
+}
+
+#[test]
+fn matmul_complex_i_squared() {
+    let i = Complex64::new(0.0, 1.0);
+    let a = Tensor::from_vec(vec![i, i], &[1, 2]).unwrap();
+    let b = Tensor::from_vec(vec![i, i], &[2, 1]).unwrap();
+    let c = matmul(&a, &b).unwrap();
+    assert_eq!(c.get(&[0, 0]), Some(Complex64::new(-2.0, 0.0)));
+}
+
+#[test]
+fn matmul_of_permuted_view() {
+    let a = Tensor::from_vec(vec![1.0f64, 2.0, 3.0, 4.0, 5.0, 6.0], &[2, 3]).unwrap();
+    let at = a.permute(&[1, 0]).unwrap();
+    let b = Tensor::from_vec(vec![1.0f64, 0.0, 0.0, 1.0], &[2, 2]).unwrap();
+    let c = matmul(&at, &b).unwrap();
+    assert_eq!(c.iter_logical().collect::<Vec<_>>(), at.iter_logical().collect::<Vec<_>>());
+}
+
+#[test]
+fn matmul_rejects_bad_shapes() {
+    let a = Tensor::<f64>::zeros(&[3, 2]);
+    let b = Tensor::<f64>::zeros(&[3, 2]);
+    assert!(matmul(&a, &b).is_err());
+    let v = Tensor::<f64>::zeros(&[2]);
+    assert!(matmul(&a, &v).is_err());
+}
+
+/// The contraction by its definition, with no matrix product.
+fn naive_tensordot(a: &Tensor<f64>, b: &Tensor<f64>, axes_a: &[usize], axes_b: &[usize]) -> Tensor<f64> {
+    let free_a: Vec<usize> = (0..a.ndim()).filter(|i| !axes_a.contains(i)).collect();
+    let free_b: Vec<usize> = (0..b.ndim()).filter(|i| !axes_b.contains(i)).collect();
+    let mut out_shape: Vec<usize> = Vec::new();
+    for &i in &free_a {
+        out_shape.push(a.shape()[i]);
+    }
+    for &i in &free_b {
+        out_shape.push(b.shape()[i]);
+    }
+    let kdims: Vec<usize> = axes_a.iter().map(|&i| a.shape()[i]).collect();
+    let mut out = Tensor::<f64>::zeros(&out_shape);
+    for flat_o in 0..out_shape.iter().product::<usize>() {
+        let oidx = unflatten(flat_o, &out_shape);
+        let mut acc = 0.0;
+        for flat_k in 0..kdims.iter().product::<usize>() {
+            let kidx = unflatten(flat_k, &kdims);
+            let mut ai = vec![0usize; a.ndim()];
+            for p in 0..free_a.len() {
+                ai[free_a[p]] = oidx[p];
+            }
+            for p in 0..axes_a.len() {
+                ai[axes_a[p]] = kidx[p];
+            }
+            let mut bi = vec![0usize; b.ndim()];
+            for p in 0..free_b.len() {
+                bi[free_b[p]] = oidx[free_a.len() + p];
+            }
+            for p in 0..axes_b.len() {
+                bi[axes_b[p]] = kidx[p];
+            }
+            acc += a.get(&ai).unwrap() * b.get(&bi).unwrap();
+        }
+        out.set(&oidx, acc).unwrap();
+    }
+    out
+}
+
+fn unflatten(flat: usize, shape: &[usize]) -> Vec<usize> {
+    let mut rem = flat;
+    let mut idx = vec![0usize; shape.len()];
+    for i in (0..shape.len()).rev() {
+        idx[i] = rem % shape[i];
+        rem /= shape[i];
+    }
+    idx
+}
+
+#[test]
+fn tensordot_matches_matmul_for_matrices() {
+    let a = Tensor::<f64>::rand_normal(&[3, 4], 1);
+    let b = Tensor::<f64>::rand_normal(&[4, 5], 2);
+    let td = tensordot(&a, &b, &[1], &[0]).unwrap();
+    let mm = matmul(&a, &b).unwrap();
+    assert!((&td - &mm).norm() < 1e-12);
+}
+
+#[test]
+fn tensordot_matrix_vector() {
+    let a = Tensor::from_vec(vec![1.0f64, 2.0, 3.0, 4.0], &[2, 2]).unwrap();
+    let v = Tensor::from_vec(vec![1.0f64, 10.0], &[2]).unwrap();
+    let r = tensordot(&a, &v, &[1], &[0]).unwrap();
+    assert_eq!(r.shape(), &[2]);
+    assert_eq!(r.iter_logical().collect::<Vec<_>>(), vec![21.0, 43.0]);
+}
+
+#[test]
+fn tensordot_double_contraction_full_reduces_to_scalar() {
+    let a = Tensor::from_vec(vec![1.0f64, 2.0, 3.0, 4.0], &[2, 2]).unwrap();
+    let r = tensordot(&a, &a, &[0, 1], &[0, 1]).unwrap();
+    assert_eq!(r.ndim(), 0);
+    assert_eq!(r.get(&[]), Some(30.0));
+}
+
+#[test]
+fn tensordot_validation_errors() {
+    let a = Tensor::<f64>::zeros(&[2, 3]);
+    let b = Tensor::<f64>::zeros(&[3, 2]);
+    assert!(tensordot(&a, &b, &[1], &[0, 1]).is_err());
+    assert!(tensordot(&a, &b, &[1, 1], &[0, 1]).is_err());
+    assert!(tensordot(&a, &b, &[0], &[0]).is_err());
+    assert!(tensordot(&a, &b, &[7], &[0]).is_err());
+}
+
+/// The Rust test draws 64 of these cases, and this takes all.
+#[test]
+fn tensordot_matches_naive() {
+    for case in 0..9000 {
+        let (seed, ra, rb) = (case as u64 / 9, 1 + case % 3, 1 + case / 3 % 3);
+        let mut rng_dims = seed;
+        let mut next_dim = || {
+            rng_dims = rng_dims.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (rng_dims >> 33) as usize % 3 + 1
+        };
+        let sa: Vec<usize> = (0..ra).map(|_| next_dim()).collect();
+        let mut sb: Vec<usize> = (0..rb).map(|_| next_dim()).collect();
+        sb[0] = sa[ra - 1];
+        let a = Tensor::<f64>::rand_normal(&sa, seed);
+        let b = Tensor::<f64>::rand_normal(&sb, seed + 1);
+        let fast = tensordot(&a, &b, &[ra - 1], &[0]).unwrap();
+        let slow = naive_tensordot(&a, &b, &[ra - 1], &[0]);
+        assert!((&fast - &slow).norm() < 1e-12 * (1.0 + slow.norm()));
+    }
+}
+
+/// Not in the Rust crate: products over the edges of tiles and blocks, against the sum of products.
+fn check_product<T: GemmScalar + crate::random::RandomScalar>(m: usize, k: usize, n: usize, tolerance: f64)
+where
+    T::Real: crate::scalar::RealScalar,
+{
+    use crate::scalar::RealScalar;
+    let a = Tensor::<T>::rand_normal(&[m, k], 1);
+    let b = Tensor::<T>::rand_normal(&[k, n], 2);
+    let c = matmul(&a, &b).unwrap();
+    for i in 0..m {
+        for j in 0..n {
+            let mut acc = T::zero();
+            for p in 0..k {
+                acc += a.get(&[i, p]).unwrap() * b.get(&[p, j]).unwrap();
+            }
+            let error = (acc - c.get(&[i, j]).unwrap()).abs();
+            assert!(error.to_f64() < tolerance * (k as f64 + 1.0), "{} {m} {k} {n}", T::NAME);
+        }
+    }
+}
+
+/// `matrixmultiply` gives an imaginary part of NaN here, since it multiplies by 1 + 0i at the end.
+#[test]
+fn a_complex_product_that_overflows_is_infinite() {
+    let a = Tensor::from_vec(vec![Complex64::new(1e200, 0.0)], &[1, 1]).unwrap();
+    assert_eq!(matmul(&a, &a).unwrap().get(&[0, 0]), Some(Complex64::new(f64::INFINITY, 0.0)));
+}
+
+#[test]
+fn matmul_matches_the_sum_of_products() {
+    for (m, k, n) in [(1, 1, 1), (2, 3, 4), (3, 2, 9), (5, 7, 13), (4, 257, 25), (67, 5, 17), (97, 9, 49)] {
+        check_product::<f32>(m, k, n, 1e-5);
+        check_product::<f64>(m, k, n, 1e-14);
+        check_product::<Complex32>(m, k, n, 1e-5);
+        check_product::<Complex64>(m, k, n, 1e-14);
+    }
+}

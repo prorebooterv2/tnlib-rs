@@ -1,0 +1,270 @@
+//! Contractions of two symmetric tensors, block by block (docs/refs/m09-contract.md).
+
+use crate::index::TensorIndex;
+use crate::refuse;
+use crate::tensor::{BlockKey, SymmetricTensor, check_one_symmetry, gate_fermionic};
+use tn_core::{GemmScalar, Scalar, Tensor, TnError};
+
+fn check_unique_labels(indices: &[TensorIndex], who: &str) -> Result<(), TnError> {
+    for i in 0..indices.len() {
+        for j in 0..i {
+            if indices[j].label() == indices[i].label() {
+                return refuse(format!("{who} has duplicate leg label {:?}", indices[i].label()));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_bosonic<T: Scalar>(t: &SymmetricTensor<T>) -> Result<(), TnError> {
+    gate_fermionic(t.indices(), "contraction of fermionic SymmetricTensors requires Koszul signs (M21)")
+}
+
+/// Contracts two tensors over the labels that they share. With none, it gives the outer product.
+///
+/// The result has the other legs of `a` and then those of `b`, or the order of `output_labels`. Each pair of legs has to
+/// have opposite directions and equal charges in the same order, as `bar()` and `flip_flow()` give. With others, the
+/// blocks would be paired in another way than the elements of the dense tensors.
+pub fn contract<T: GemmScalar>(
+    a: &SymmetricTensor<T>,
+    b: &SymmetricTensor<T>,
+    output_labels: Option<&[&str]>,
+) -> Result<SymmetricTensor<T>, TnError> {
+    check_bosonic(a)?;
+    check_bosonic(b)?;
+    check_unique_labels(a.indices(), "left operand")?;
+    check_unique_labels(b.indices(), "right operand")?;
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    for i in 0..a.ndim() {
+        for j in 0..b.ndim() {
+            if a.indices()[i].label() == b.indices()[j].label() {
+                pairs.push((i, j));
+            }
+        }
+    }
+    for &(i, j) in &pairs {
+        check_pair(&a.indices()[i], &b.indices()[j], a.indices()[i].label())?;
+    }
+    let result = contract_pairs(a, b, &pairs)?;
+    match output_labels {
+        None => Ok(result),
+        Some(labels) => with_label_order(result, labels),
+    }
+}
+
+fn with_label_order<T: Scalar>(t: SymmetricTensor<T>, labels: &[&str]) -> Result<SymmetricTensor<T>, TnError> {
+    if labels.len() != t.ndim() {
+        return refuse(format!("output_labels has {} entries for a rank-{} result", labels.len(), t.ndim()));
+    }
+    let mut axes = Vec::with_capacity(labels.len());
+    for &label in labels {
+        match t.indices().iter().position(|i| i.label() == label) {
+            Some(axis) => axes.push(axis),
+            None => return refuse(format!("output label {label:?} not in result")),
+        }
+    }
+    t.transpose(&axes)
+}
+
+fn check_pair(a: &TensorIndex, b: &TensorIndex, label: &str) -> Result<(), TnError> {
+    if a.symmetry() != b.symmetry() {
+        return refuse(format!("leg {label:?}: symmetry mismatch between operands"));
+    }
+    if a.flow() == b.flow() {
+        return refuse(format!(
+            "leg {label:?}: contracted legs must have OPPOSITE flows (got {:?} on both); \
+             use flip_flow()/bar() on one operand",
+            a.flow()
+        ));
+    }
+    if !a.has_charges_of(b) {
+        return refuse(format!(
+            "leg {label:?}: contracted legs must carry elementwise-EQUAL dense charges \
+             (the flip_flow/bar convention); positional and block pairing would \
+             otherwise disagree silently (#834). Note: dual()/dagger() NEGATE \
+             charges and are not the contraction convention."
+        ));
+    }
+    Ok(())
+}
+
+/// A block as a matrix, with the contracted legs on one side and the free ones on the other.
+struct Matrix<T> {
+    /// The charges of the contracted legs, and of the free ones.
+    contracted: BlockKey,
+    free: BlockKey,
+    free_shape: Vec<usize>,
+    /// Row by row.
+    elements: Tensor<T>,
+    /// The products of the dimensions of the contracted legs, and of the free ones.
+    inner: usize,
+    outer: usize,
+}
+
+/// `axes` has all legs, in the order that the matrices need. The contracted ones are `contracted`.
+fn matrices<T: Scalar>(
+    t: &SymmetricTensor<T>,
+    axes: &[usize],
+    contracted: &[usize],
+    free: &[usize],
+) -> Result<Vec<Matrix<T>>, TnError> {
+    let mut list = Vec::with_capacity(t.n_blocks());
+    for (key, block) in t.block_list() {
+        let free_shape: Vec<usize> = free.iter().map(|&i| block.shape()[i]).collect();
+        let outer = free_shape.iter().product();
+        let inner = contracted.iter().map(|&i| block.shape()[i]).product();
+        list.push(Matrix {
+            contracted: contracted.iter().map(|&i| key[i]).collect(),
+            free: free.iter().map(|&i| key[i]).collect(),
+            free_shape,
+            elements: block.permute(axes)?.contiguous(),
+            inner,
+            outer,
+        });
+    }
+    Ok(list)
+}
+
+/// A product of two blocks that adds to the block with this key.
+struct Term {
+    key: BlockKey,
+    a: usize,
+    b: usize,
+}
+
+fn joined<A: Copy>(first: &[A], second: &[A]) -> Vec<A> {
+    let mut all = Vec::with_capacity(first.len() + second.len());
+    all.extend_from_slice(first);
+    all.extend_from_slice(second);
+    all
+}
+
+/// The products of blocks with the same contracted charges, by key. Those of one key are in the order of `a`'s blocks,
+/// and then of `b`'s, since the order of a sum changes its rounding.
+fn terms<T>(a: &[Matrix<T>], b: &[Matrix<T>]) -> Vec<Term> {
+    let mut b_order: Vec<usize> = (0..b.len()).collect();
+    b_order.sort_by(|&i, &j| b[i].contracted.cmp(&b[j].contracted));
+    let mut terms = Vec::new();
+    for i in 0..a.len() {
+        let wanted = &a[i].contracted;
+        let mut at = b_order.partition_point(|&j| b[j].contracted < *wanted);
+        while at < b_order.len() && b[b_order[at]].contracted == *wanted {
+            let j = b_order[at];
+            terms.push(Term { key: joined(&a[i].free, &b[j].free), a: i, b: j });
+            at += 1;
+        }
+    }
+    terms.sort_by(|x, y| x.key.cmp(&y.key));
+    terms
+}
+
+fn multiply<T: GemmScalar>(a: &Matrix<T>, b: &Matrix<T>, out: &mut [T]) {
+    assert!(a.inner == b.inner, "legs with equal charges have equal sectors");
+    let left = a.elements.contiguous_slice().expect("contiguous() is canonical");
+    let right = b.elements.contiguous_slice().expect("contiguous() is canonical");
+    T::gemm(a.outer, a.inner, b.outer, left, right, out);
+}
+
+fn add_to<T: Scalar>(sum: &mut [T], more: &[T]) {
+    let sum = &mut sum[..more.len()];
+    for i in 0..more.len() {
+        sum[i] = sum[i] + more[i];
+    }
+}
+
+/// Contracts legs that `check_pair` has accepted, in the order of `a`'s legs.
+fn contract_pairs<T: GemmScalar>(
+    a: &SymmetricTensor<T>,
+    b: &SymmetricTensor<T>,
+    pairs: &[(usize, usize)],
+) -> Result<SymmetricTensor<T>, TnError> {
+    let axes_a: Vec<usize> = pairs.iter().map(|pair| pair.0).collect();
+    let axes_b: Vec<usize> = pairs.iter().map(|pair| pair.1).collect();
+    let free_a: Vec<usize> = (0..a.ndim()).filter(|i| !axes_a.contains(i)).collect();
+    let free_b: Vec<usize> = (0..b.ndim()).filter(|i| !axes_b.contains(i)).collect();
+    let mut indices: Vec<TensorIndex> = free_a.iter().map(|&i| a.indices()[i].clone()).collect();
+    for &i in &free_b {
+        indices.push(b.indices()[i].clone());
+    }
+    check_one_symmetry(&indices)?;
+
+    let left = matrices(a, &joined(&free_a, &axes_a), &axes_a, &free_a)?;
+    let right = matrices(b, &joined(&axes_b, &free_b), &axes_b, &free_b)?;
+    let terms = terms(&left, &right);
+    let mut blocks: Vec<(BlockKey, Tensor<T>)> = Vec::new();
+    let mut product: Vec<T> = Vec::new();
+    let mut next = 0;
+    while next < terms.len() {
+        let first = &terms[next];
+        let (x, y) = (&left[first.a], &right[first.b]);
+        let length = x.outer * y.outer;
+        let mut sum = vec![T::zero(); length];
+        multiply(x, y, &mut sum);
+        next += 1;
+        while next < terms.len() && terms[next].key == first.key {
+            product.resize(length, T::zero());
+            multiply(&left[terms[next].a], &right[terms[next].b], &mut product);
+            add_to(&mut sum, &product);
+            next += 1;
+        }
+        blocks.push((first.key.clone(), Tensor::from_vec(sum, &joined(&x.free_shape, &y.free_shape))?));
+    }
+    Ok(SymmetricTensor::from_sorted(blocks, indices))
+}
+
+impl<T: Scalar> SymmetricTensor<T> {
+    /// The same tensor with these labels, one for each leg.
+    pub fn relabeled(&self, labels: &[&str]) -> Result<SymmetricTensor<T>, TnError> {
+        if labels.len() != self.ndim() {
+            return refuse(format!("{} labels for a rank-{} tensor", labels.len(), self.ndim()));
+        }
+        let mut indices = Vec::with_capacity(labels.len());
+        for i in 0..labels.len() {
+            indices.push(self.indices()[i].relabel(labels[i]));
+        }
+        Ok(SymmetricTensor::from_sorted(self.block_list().to_vec(), indices))
+    }
+}
+
+/// Whether each axis is below `ndim`, and none is repeated.
+fn check_axes(axes: &[usize], ndim: usize) -> Result<(), TnError> {
+    for i in 0..axes.len() {
+        if axes[i] >= ndim || axes[..i].contains(&axes[i]) {
+            return Err(TnError::InvalidAxes { axes: axes.to_vec(), ndim });
+        }
+    }
+    Ok(())
+}
+
+/// Contracts leg `axes_a[i]` of `a` with leg `axes_b[i]` of `b`, whatever their labels. The rules for the legs are those
+/// of `contract`.
+///
+/// The result has the other legs of `a` and then those of `b`, with the labels `z0`, `z1` and so on.
+pub fn tensordot_sym<T: GemmScalar>(
+    a: &SymmetricTensor<T>,
+    b: &SymmetricTensor<T>,
+    axes_a: &[usize],
+    axes_b: &[usize],
+) -> Result<SymmetricTensor<T>, TnError> {
+    if axes_a.len() != axes_b.len() {
+        return refuse("axis lists must have equal length".to_string());
+    }
+    check_axes(axes_a, a.ndim())?;
+    check_axes(axes_b, b.ndim())?;
+    check_bosonic(a)?;
+    check_bosonic(b)?;
+    // In the order of a's legs, as `contract` has them.
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    for i in 0..a.ndim() {
+        if let Some(p) = axes_a.iter().position(|&x| x == i) {
+            check_pair(&a.indices()[i], &b.indices()[axes_b[p]], &format!("c{p}"))?;
+            pairs.push((i, axes_b[p]));
+        }
+    }
+    let result = contract_pairs(a, b, &pairs)?;
+    let labels: Vec<String> = (0..result.ndim()).map(|i| format!("z{i}")).collect();
+    result.relabeled(&labels.iter().map(|l| l.as_str()).collect::<Vec<&str>>())
+}
+
+#[cfg(test)]
+mod tests;

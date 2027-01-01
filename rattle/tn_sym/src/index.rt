@@ -1,0 +1,235 @@
+//! What a tensor knows of one of its legs: the charge of each basis state, the direction and the label. The rules are
+//! those of tenax (docs/refs/m07-index.md).
+
+use crate::refuse;
+use crate::symmetry::{Flow, Symmetry};
+use std::sync::Arc;
+use tn_core::TnError;
+
+/// The two legs that a fused leg was made from, and its direction then.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FuseInfo {
+    pub parents: Vec<TensorIndex>,
+    pub fused_flow: Option<Flow>,
+}
+
+/// One leg of a symmetric tensor.
+///
+/// `sectors` has the canonical charges, ascending, and `multiplicities` the number of states of each. Two legs are equal
+/// if the symmetry, the direction, the label and the list `charges()` are. So the order of the states counts, but not
+/// what the leg was fused from.
+#[derive(Debug, Clone)]
+pub struct TensorIndex {
+    symmetry: Symmetry,
+    sectors: Vec<i64>,
+    multiplicities: Vec<u32>,
+    flow: Flow,
+    label: String,
+    fuse_info: Option<Arc<FuseInfo>>,
+    /// The charge of each state, if they were given. Otherwise the states are sorted by charge.
+    given: Option<Arc<Vec<i64>>>,
+}
+
+/// Adds `count` states with the charge `q` to a table of sectors.
+fn add_states(sectors: &mut Vec<i64>, multiplicities: &mut Vec<u32>, q: i64, count: u32) -> Result<(), TnError> {
+    match sectors.binary_search(&q) {
+        Ok(i) => match multiplicities[i].checked_add(count) {
+            Some(sum) => multiplicities[i] = sum,
+            None => return refuse(format!("the multiplicity of charge {q} is too large")),
+        },
+        Err(i) => {
+            sectors.insert(i, q);
+            multiplicities.insert(i, count);
+        }
+    }
+    Ok(())
+}
+
+impl TensorIndex {
+    /// From a table of sectors, in any order. The charges are made canonical, and equal ones are put together.
+    pub fn new(
+        symmetry: Symmetry,
+        sectors: Vec<i64>,
+        multiplicities: Vec<u32>,
+        flow: Flow,
+        label: &str,
+    ) -> Result<Self, TnError> {
+        if sectors.len() != multiplicities.len() {
+            return Err(TnError::LengthMismatch { expected: sectors.len(), got: multiplicities.len() });
+        }
+        let (mut merged, mut counts) = (Vec::new(), Vec::new());
+        for i in 0..sectors.len() {
+            add_states(&mut merged, &mut counts, symmetry.canonicalize(sectors[i]), multiplicities[i])?;
+        }
+        Ok(TensorIndex {
+            symmetry,
+            sectors: merged,
+            multiplicities: counts,
+            flow,
+            label: label.to_string(),
+            fuse_info: None,
+            given: None,
+        })
+    }
+
+    /// From the charge of each state, whose order is kept.
+    pub fn from_charges(symmetry: Symmetry, charges: &[i64], flow: Flow, label: &str) -> Result<Self, TnError> {
+        let mut given = Vec::with_capacity(charges.len());
+        let (mut sectors, mut multiplicities) = (Vec::new(), Vec::new());
+        for &q in charges {
+            let q = symmetry.canonicalize(q);
+            given.push(q);
+            add_states(&mut sectors, &mut multiplicities, q, 1)?;
+        }
+        Ok(TensorIndex {
+            symmetry,
+            sectors,
+            multiplicities,
+            flow,
+            label: label.to_string(),
+            fuse_info: None,
+            given: Some(Arc::new(given)),
+        })
+    }
+
+    pub(crate) fn with_fuse_info(self, info: FuseInfo) -> Self {
+        let mut index = self;
+        index.fuse_info = Some(Arc::new(info));
+        index
+    }
+
+    pub fn symmetry(&self) -> &Symmetry {
+        &self.symmetry
+    }
+
+    pub fn sectors(&self) -> &[i64] {
+        &self.sectors
+    }
+
+    pub fn multiplicities(&self) -> &[u32] {
+        &self.multiplicities
+    }
+
+    pub fn flow(&self) -> Flow {
+        self.flow
+    }
+
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+
+    pub fn fuse_info(&self) -> Option<&Arc<FuseInfo>> {
+        self.fuse_info.as_ref()
+    }
+
+    /// The number of states.
+    pub fn dim(&self) -> usize {
+        let mut dim = 0;
+        for &m in &self.multiplicities {
+            dim += m as usize;
+        }
+        dim
+    }
+
+    pub fn n_sectors(&self) -> usize {
+        self.sectors.len()
+    }
+
+    /// The charge of each state, in the order given to `from_charges`, or else ascending.
+    pub fn charges(&self) -> Vec<i64> {
+        if let Some(given) = &self.given {
+            return given.to_vec();
+        }
+        let mut charges = Vec::with_capacity(self.dim());
+        for i in 0..self.sectors.len() {
+            for _ in 0..self.multiplicities[i] {
+                charges.push(self.sectors[i]);
+            }
+        }
+        charges
+    }
+
+    /// Whether `charges()` is the same for both.
+    pub(crate) fn has_charges_of(&self, other: &TensorIndex) -> bool {
+        match (&self.given, &other.given) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a.as_slice() == b.as_slice(),
+            _ => self.charges() == other.charges(),
+        }
+    }
+
+    pub fn multiplicity(&self, charge: i64) -> u32 {
+        match self.sectors.binary_search(&charge) {
+            Ok(i) => self.multiplicities[i],
+            Err(_) => 0,
+        }
+    }
+
+    pub fn has_sector(&self, charge: i64) -> bool {
+        self.sectors.binary_search(&charge).is_ok()
+    }
+
+    /// How many states come before a sector's, if they are sorted by charge.
+    pub fn sector_offset(&self, charge: i64) -> Result<usize, TnError> {
+        let Ok(i) = self.sectors.binary_search(&charge) else {
+            return refuse(format!("charge {charge} not in sectors {:?}", self.sectors));
+        };
+        Ok(self.multiplicities[..i].iter().map(|&m| m as usize).sum())
+    }
+
+    /// The dual leg: the other direction, and the inverse of each charge. It isn't what this leg contracts with, which is
+    /// `flip_flow()`.
+    pub fn dual(&self) -> Self {
+        let inverse = |q: i64| self.symmetry.canonicalize(self.symmetry.dual(q));
+        let sectors = self.sectors.iter().map(|&q| inverse(q)).collect();
+        let counts = self.multiplicities.clone();
+        let mut dual = Self::new(self.symmetry.clone(), sectors, counts, self.flow.flip(), &self.label)
+            .expect("the lengths are the same, and no two charges have the same inverse");
+        if let Some(given) = &self.given {
+            dual.given = Some(Arc::new(given.iter().map(|&q| inverse(q)).collect()));
+        }
+        dual
+    }
+
+    /// The leg that this one contracts with: the other direction, and the same charges.
+    pub fn flip_flow(&self) -> Self {
+        let mut flipped = self.clone();
+        flipped.flow = self.flow.flip();
+        flipped
+    }
+
+    pub fn relabel(&self, new_label: &str) -> Self {
+        let mut index = self.clone();
+        index.label = new_label.to_string();
+        index
+    }
+
+    fn is_same_kind(&self, other: &TensorIndex) -> bool {
+        std::mem::discriminant(&self.symmetry) == std::mem::discriminant(&other.symmetry)
+    }
+
+    /// Whether the states of `other`, in their order, have the inverse charges. This doesn't say whether the two can be
+    /// contracted.
+    pub fn is_dual_of(&self, other: &TensorIndex) -> bool {
+        self.is_same_kind(other)
+            && self.flow != other.flow
+            && self.dim() == other.dim()
+            && self.charges() == other.charges().iter().map(|&q| self.symmetry.dual(q)).collect::<Vec<_>>()
+    }
+
+    /// Whether the kind of symmetry and the dimension are the same, and the directions opposite.
+    pub fn compatible_with(&self, other: &TensorIndex) -> bool {
+        self.is_same_kind(other) && self.dim() == other.dim() && self.flow != other.flow
+    }
+}
+
+impl PartialEq for TensorIndex {
+    fn eq(&self, other: &Self) -> bool {
+        self.symmetry == other.symmetry
+            && self.flow == other.flow
+            && self.label == other.label
+            && self.has_charges_of(other)
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,36 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/tn-core",
+    "crates/tn-linalg",
+    "crates/tn-sym",
+    "crates/tn-net",
+    "crates/tn-alg",
+    "crates/tnlib",
+    "crates/tn-viz",
+]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+repository = "https://github.com/prorebooterv2/tnlib-rs"
+keywords = ["tensor-network", "quantum", "physics", "einsum", "dmrg"]
+categories = ["science", "mathematics"]
+
+[workspace.dependencies]
+num-complex = "0.4"
+num-traits = "0.2"
+smallvec = "1"
+rand = "0.9"
+rand_distr = "0.5"
+proptest = "1"
+criterion = "0.7"
+matrixmultiply = { version = "0.3", features = ["cgemm"] }
+faer = "0.24"
+tn-core = { path = "crates/tn-core" }
+tn-linalg = { path = "crates/tn-linalg" }
+tn-sym = { path = "crates/tn-sym" }
+tn-net = { path = "crates/tn-net" }
+tn-alg = { path = "crates/tn-alg" }

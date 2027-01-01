@@ -1,0 +1,145 @@
+//! The thin SVD, on one thread.
+//!
+//! `decompose` reduces the matrix to a real bidiagonal one (`bidiagonal`), and takes that one's SVD by divide and
+//! conquer (`divide`), with `iterate` for the smallest parts. If there are many more rows than columns, it does this for R of a QR
+//! decomposition. `plain` has the textbook method, as an oracle for the tests.
+//!
+//! Inside, a matrix has at least as many rows as columns, its columns are contiguous, and the largest number's size is
+//! about 1. The factors are lists of singular vectors, each contiguous.
+
+mod bidiagonal;
+mod checked;
+pub mod divide;
+pub mod iterate;
+pub mod plain;
+mod secular;
+
+use crate::numbers::{Numbers, Scale, Workspace};
+use crate::qr::{Reflected, factor, upper_triangle};
+use crate::reflect::apply_reflectors;
+use crate::scalar::{LinalgReal, LinalgScalar};
+
+pub use bidiagonal::negated_row;
+
+/// Below this, a number of a bidiagonal matrix counts as zero beside the largest one, whose size is about 1. Squares of
+/// larger ones are still exact to the last digit.
+const TINY: f64 = 1e-140;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SvdError {
+    /// A NaN or an infinity in the matrix, or an iteration that reached its limit. The name is faer's.
+    NoConvergence,
+    /// A NaN or an infinity in a symmetric matrix.
+    NotFinite,
+}
+
+/// `A = U · diag(s) · Vh`, with all matrices row by row.
+#[derive(Debug)]
+pub struct Factors<T: LinalgScalar> {
+    pub u: Vec<T>,
+    pub s: Vec<T::Part>,
+    pub vh: Vec<T>,
+}
+
+/// A decomposition of a matrix of `rows` by `columns`, for `columns <= rows`, in descending order. Vector `i` starts at
+/// `i` times its length, which is `rows` in `left` and `columns` in `right`.
+struct Triplets<R> {
+    left: Numbers<R>,
+    values: Vec<f64>,
+    right: Numbers<R>,
+}
+
+/// The thin SVD of `a`, which has `m` rows of `n` numbers.
+pub fn decompose<T: LinalgScalar>(m: usize, n: usize, a: &[T]) -> Result<Factors<T>, SvdError> {
+    run(m, n, a, fast::<T::Part>)
+}
+
+/// Orients and scales the matrix, and undoes both after `method`.
+fn run<T: LinalgScalar>(
+    m: usize,
+    n: usize,
+    a: &[T],
+    method: fn(usize, usize, Numbers<T::Part>) -> Result<Triplets<T::Part>, SvdError>,
+) -> Result<Factors<T>, SvdError> {
+    assert!(m.checked_mul(n) == Some(a.len()));
+    if m == 0 || n == 0 {
+        return Ok(Factors { u: Vec::new(), s: Vec::new(), vh: Vec::new() });
+    }
+    // The rows of a wide matrix are the columns of its transpose, which has the same factors, swapped.
+    let is_wide = m <= n;
+    let (rows, columns) = if is_wide { (n, m) } else { (m, n) };
+    let mut b = Numbers::from_scalars(a);
+    if !is_wide {
+        b = b.transposed(m, n);
+    }
+    let Some(scale) = Scale::to_one(b.view()) else {
+        return Err(SvdError::NoConvergence);
+    };
+    scale.apply(&mut b.view_mut());
+    let Triplets { left, values, mut right } = method(rows, columns, b)?;
+
+    // B = L S Rᴴ, so A is that or its transpose, conj(R) S Lᵀ.
+    right.conjugate();
+    let (u, vh) = if is_wide { (right.transposed(m, m), left) } else { (left.transposed(n, m), right) };
+    Ok(Factors { u: u.into_scalars(), s: scale.undo(&values), vh: vh.into_scalars() })
+}
+
+fn fast<R: LinalgReal>(rows: usize, columns: usize, mut b: Numbers<R>) -> Result<Triplets<R>, SvdError> {
+    let mut space = Workspace::new();
+    let n = columns;
+    // From here on, the reflectors of the QR decomposition cost less than a longer reduction.
+    if rows < 3 * n {
+        return by_reduction(rows, n, b, rows, &mut space);
+    }
+    let Reflected { diagonal, taus } = factor(rows, n, &mut b, &mut space);
+    let r = upper_triangle(rows, n, &b, &diagonal);
+    let mut triplets = by_reduction(n, n, r, rows, &mut space)?;
+    apply_reflectors(b.view(), rows, 0, &taus, &mut triplets.left, false, &mut space);
+    Ok(triplets)
+}
+
+/// The left vectors get zeros at their ends, up to `length`.
+fn by_reduction<R: LinalgReal>(
+    rows: usize,
+    n: usize,
+    mut b: Numbers<R>,
+    length: usize,
+    space: &mut Workspace<R>,
+) -> Result<Triplets<R>, SvdError> {
+    let bidiagonal::Reduced { mut diagonal, mut above, left_taus, right, right_taus } =
+        bidiagonal::reduce(rows, n, &mut b, space);
+    let divide::Parts { left: small_left, right: small_right, mut order } =
+        divide::decompose::<R>(&mut diagonal, &mut above, true, space)?;
+    order.reverse();
+
+    let mut left = spread(&order, &small_left, n, rows, b.is_complex());
+    apply_reflectors(b.view(), rows, 0, &left_taus, &mut left, false, space);
+    if rows < length {
+        let mut longer = Numbers::zeros(n * length, b.is_complex());
+        for i in 0..n {
+            longer.range_mut(i * length, i * length + rows).copy_from(left.range(i * rows, (i + 1) * rows));
+        }
+        left = longer;
+    }
+    let mut full_right = spread(&order, &small_right, n, n, b.is_complex());
+    apply_reflectors(right.view(), n, 1, &right_taus, &mut full_right, false, space);
+    Ok(Triplets { left, values: order.iter().map(|&i| diagonal[i]).collect(), right: full_right })
+}
+
+/// The rows of a real matrix with `n` columns, in this order, with zeros at their ends up to `length`.
+pub fn spread<R: LinalgReal>(
+    order: &[usize],
+    small: &[R],
+    n: usize,
+    length: usize,
+    is_complex: bool,
+) -> Numbers<R> {
+    let mut all = Numbers::zeros(order.len() * length, is_complex);
+    for (i, &from) in order.iter().enumerate() {
+        all.re[i * length..i * length + n].copy_from_slice(&small[from * n..from * n + n]);
+    }
+    all
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,296 @@
+//! DMRG with a U(1) symmetry, in the sector of a product state. Only blocks that conserve the charge are stored.
+//!
+//! The legs' directions are In, In, Out for a site's (left, physical, right), and In, In, Out, Out for an operator's
+//! (left, out, in, right). The environment on the left has (bra, operator, ket) with In, Out, Out, and the one on the
+//! right has the opposite directions.
+
+use crate::dmrg::{DmrgConfig, site_densities, site_values, sweep_bonds};
+use crate::mpo::Mpo;
+use crate::observe::{BondUpdate, DmrgEvent};
+use crate::ops::sz;
+use crate::tools::{refuse, scale_axis, truncation, unit_spectrum};
+use std::collections::BTreeMap;
+use tn_core::{Scalar, Tensor, TnError};
+use tn_linalg::{LinalgScalar, LinearOp, TruncationSpec, lanczos_ground};
+use tn_sym::{Flow, SymSvd, SymmetricTensor, Symmetry, TensorIndex, svd_sym, tensordot_sym};
+
+/// A leg of a U(1) tensor.
+fn leg(charges: &[i64], flow: Flow, label: &str) -> Result<TensorIndex, TnError> {
+    TensorIndex::from_charges(Symmetry::U1, charges, flow, label)
+}
+
+/// An operator with symmetric sites. The charge of each state of a bond follows from the elements that aren't zero, from
+/// left to right. If two of them ask for different ones, the operator doesn't conserve the charge, which is an error.
+///
+/// Elements up to `tol` count as zero. A state that no element leads to gets the charge 0.
+pub fn symmetrize_mpo<T: LinalgScalar>(
+    mpo: &Mpo<T>,
+    phys_charges: &[i64],
+    tol: f64,
+) -> Result<Vec<SymmetricTensor<T>>, TnError> {
+    let d = phys_charges.len();
+    let mut sites = Vec::with_capacity(mpo.n_sites());
+    let mut left: Vec<i64> = vec![0];
+    for k in 0..mpo.n_sites() {
+        let site = mpo.site(k);
+        if site.shape()[1] != d || site.shape()[2] != d {
+            return refuse("phys_charges length must match the MPO physical dim");
+        }
+        if site.shape()[0] != left.len() {
+            return refuse("internal: wl charge count mismatch");
+        }
+        let right = right_charges(site, k, &left, phys_charges, tol)?;
+        let legs = vec![
+            leg(&left, Flow::In, "wl")?,
+            leg(phys_charges, Flow::In, "po")?,
+            leg(phys_charges, Flow::Out, "pi")?,
+            leg(&right, Flow::Out, "wr")?,
+        ];
+        sites.push(SymmetricTensor::from_dense(site, legs, tol)?);
+        left = right;
+    }
+    Ok(sites)
+}
+
+/// The charges of the bond right of site `k`, given those left of it.
+fn right_charges<T: LinalgScalar>(
+    site: &Tensor<T>,
+    k: usize,
+    left: &[i64],
+    phys_charges: &[i64],
+    tol: f64,
+) -> Result<Vec<i64>, TnError> {
+    let mut right: Vec<Option<i64>> = vec![None; site.shape()[3]];
+    let mut elements = site.iter_logical();
+    for &ql in left {
+        for &out in phys_charges {
+            for &input in phys_charges {
+                let q = ql + out - input;
+                for b in 0..right.len() {
+                    let x = elements.next().expect("there is one for each choice of indices");
+                    if T::widen(Scalar::abs(x)) <= tol {
+                        continue;
+                    }
+                    match right[b] {
+                        Some(other) if other != q => {
+                            return refuse(format!(
+                                "MPO does not conserve the symmetry: site {k} bond \
+                                 state {b} requires charges {other} and {q}"
+                            ));
+                        }
+                        _ => right[b] = Some(q),
+                    }
+                }
+            }
+        }
+    }
+    Ok(right.into_iter().map(|q| q.unwrap_or(0)).collect())
+}
+
+/// A state of a finite chain with a U(1) symmetry. Its sites have the legs (left, physical, right), whatever their labels.
+#[derive(Debug, Clone)]
+pub struct SymMps<T> {
+    pub sites: Vec<SymmetricTensor<T>>,
+}
+
+impl<T: LinalgScalar> SymMps<T> {
+    /// The product of the basis states with these numbers, one for each site. Its charge is the sum of theirs.
+    pub fn product_state(phys_charges: &[i64], basis: &[usize]) -> Result<Self, TnError> {
+        let mut sites = Vec::with_capacity(basis.len());
+        let mut left = 0;
+        for &b in basis {
+            if b >= phys_charges.len() {
+                return refuse("basis index out of range");
+            }
+            let right = left + phys_charges[b];
+            let legs =
+                vec![leg(&[left], Flow::In, "l")?, leg(phys_charges, Flow::In, "p")?, leg(&[right], Flow::Out, "r")?];
+            let mut site = Tensor::zeros(&[1, phys_charges.len(), 1]);
+            site.set(&[0, b, 0], T::one())?;
+            sites.push(SymmetricTensor::from_dense(&site, legs, 1e-14)?);
+            left = right;
+        }
+        Ok(SymMps { sites })
+    }
+
+    /// The state's charge, which is that of the last bond, or 0 without sites.
+    pub fn total_charge(&self) -> i64 {
+        match self.sites.last() {
+            Some(site) => site.indices()[2].sectors().first().copied().unwrap_or(0),
+            None => 0,
+        }
+    }
+}
+
+/// The effective Hamiltonian of two sites, as an operator on tensors with the legs (left, p1, p2, right).
+struct TwoSites<'a, T> {
+    left: &'a SymmetricTensor<T>,
+    w1: &'a SymmetricTensor<T>,
+    w2: &'a SymmetricTensor<T>,
+    right: &'a SymmetricTensor<T>,
+}
+
+impl<'a, T: LinalgScalar> LinearOp<T> for TwoSites<'a, T> {
+    type V = SymmetricTensor<T>;
+
+    /// An operator can't return an error, so tensors that don't fit panic here, as in the Rust crate.
+    fn matvec(&self, theta: &SymmetricTensor<T>) -> SymmetricTensor<T> {
+        let fit = "the bonds of the state and of the operator fit";
+        let x = tensordot_sym(self.left, theta, &[2], &[0]).expect(fit); // (b, w, p1, p2, r)
+        let x = tensordot_sym(&x, self.w1, &[1, 2], &[0, 2]).expect(fit); // (b, p2, r, o1, w')
+        let x = tensordot_sym(&x, self.w2, &[4, 1], &[0, 2]).expect(fit); // (b, r, o1, o2, w'')
+        tensordot_sym(&x, self.right, &[1, 4], &[2, 1]).expect(fit) // (b, o1, o2, b')
+    }
+}
+
+/// Takes one more site into an environment on its left.
+fn absorb_left<T: LinalgScalar>(
+    e: &SymmetricTensor<T>,
+    site: &SymmetricTensor<T>,
+    w: &SymmetricTensor<T>,
+) -> Result<SymmetricTensor<T>, TnError> {
+    let x = tensordot_sym(e, &site.bar(), &[0], &[0])?; // (w, k, po, b')
+    let x = tensordot_sym(&x, w, &[0, 2], &[0, 1])?; // (k, b', pi, w')
+    tensordot_sym(&x, site, &[0, 2], &[0, 1]) // (b', w', k')
+}
+
+/// Takes one more site into an environment on its right.
+fn absorb_right<T: LinalgScalar>(
+    e: &SymmetricTensor<T>,
+    site: &SymmetricTensor<T>,
+    w: &SymmetricTensor<T>,
+) -> Result<SymmetricTensor<T>, TnError> {
+    let x = tensordot_sym(&site.bar(), e, &[2], &[0])?; // (b, po, w', k')
+    let x = tensordot_sym(&x, w, &[1, 2], &[1, 3])?; // (b, k', w, pi)
+    tensordot_sym(&x, site, &[1, 3], &[2, 1]) // (b, w, k)
+}
+
+/// The environment beyond an end of the chain, whose bonds have a single state with this charge.
+fn end<T: LinalgScalar>(charge: i64, bra: Flow) -> Result<SymmetricTensor<T>, TnError> {
+    let others = bra.flip();
+    let legs = vec![leg(&[charge], bra, "b")?, leg(&[0], others, "w")?, leg(&[charge], others, "k")?];
+    SymmetricTensor::from_dense(&Tensor::ones(&[1, 1, 1]), legs, 1e-14)
+}
+
+/// The state, and the contractions of the sites on each side, as in `Chain`.
+struct SymChain<'a, T> {
+    mpo: &'a [SymmetricTensor<T>],
+    sites: Vec<SymmetricTensor<T>>,
+    left: Vec<SymmetricTensor<T>>,
+    right: Vec<SymmetricTensor<T>>,
+}
+
+pub struct SymDmrg;
+
+impl SymDmrg {
+    /// As `Dmrg::run`, from a product state, or from another one with orthonormal rows in all sites but the first. It gives
+    /// the energy and the state.
+    pub fn run<T: LinalgScalar>(
+        mpo: &[SymmetricTensor<T>],
+        psi0: &SymMps<T>,
+        cfg: &DmrgConfig,
+    ) -> Result<(f64, SymMps<T>), TnError> {
+        Self::run_observed(mpo, psi0, cfg, &mut |_| true)
+    }
+
+    /// The same, and tells `obs` of each step, with the sectors of each bond. If that returns `false`, the run stops and
+    /// gives the state so far.
+    pub fn run_observed<T: LinalgScalar>(
+        mpo: &[SymmetricTensor<T>],
+        psi0: &SymMps<T>,
+        cfg: &DmrgConfig,
+        obs: &mut dyn FnMut(DmrgEvent) -> bool,
+    ) -> Result<(f64, SymMps<T>), TnError> {
+        let length = psi0.sites.len();
+        if mpo.len() != length || length < 2 {
+            return refuse("MPO/MPS mismatch or chain too short");
+        }
+        let mut chain = SymChain {
+            mpo,
+            sites: psi0.sites.clone(),
+            left: vec![end(0, Flow::In)?; length + 1],
+            right: vec![end(psi0.total_charge(), Flow::Out)?; length + 1],
+        };
+        for k in (1..length).rev() {
+            chain.right[k] = absorb_right(&chain.right[k + 1], &chain.sites[k], &mpo[k])?;
+        }
+        let spec = truncation(cfg.max_bond_dim, cfg.svd_trunc_err);
+        let energy = sweep_bonds(length - 2, cfg, obs, &mut Vec::new(), |sweep, bond, moving_right| {
+            optimize_bond(&mut chain, bond, cfg, &spec, sweep, moving_right)
+        })?;
+        Ok((energy, SymMps { sites: chain.sites }))
+    }
+}
+
+/// Multiplies each state of the bond, which is leg `axis`, by its number in `weights`.
+fn scale_bond<T: LinalgScalar>(
+    t: &SymmetricTensor<T>,
+    axis: usize,
+    weights: &[f64],
+) -> Result<SymmetricTensor<T>, TnError> {
+    let mut of_charge: BTreeMap<i64, Vec<f64>> = BTreeMap::new();
+    for (&q, &w) in t.indices()[axis].charges().iter().zip(weights.iter()) {
+        match of_charge.get_mut(&q) {
+            Some(list) => list.push(w),
+            None => {
+                of_charge.insert(q, vec![w]);
+            }
+        }
+    }
+    let mut blocks = BTreeMap::new();
+    for (key, block) in t.blocks() {
+        blocks.insert(key.clone(), scale_axis(block, axis, &of_charge[&key[axis]]));
+    }
+    SymmetricTensor::new(blocks, t.indices().to_vec())
+}
+
+/// As `optimize_bond` in `dmrg`.
+fn optimize_bond<T: LinalgScalar>(
+    chain: &mut SymChain<'_, T>,
+    k: usize,
+    cfg: &DmrgConfig,
+    spec: &TruncationSpec,
+    sweep: usize,
+    moving_right: bool,
+) -> Result<BondUpdate, TnError> {
+    let theta = tensordot_sym(&chain.sites[k], &chain.sites[k + 1], &[2], &[0])?;
+    let op = TwoSites { left: &chain.left[k], w1: &chain.mpo[k], w2: &chain.mpo[k + 1], right: &chain.right[k + 2] };
+    let found = lanczos_ground(&op, &theta, cfg.lanczos_max_iter, cfg.lanczos_tol)?;
+    let theta = found.eigenvector.relabeled(&["l", "p1", "p2", "r"])?;
+    let site_sz = if theta.indices()[1].dim() == 2 && theta.indices()[2].dim() == 2 {
+        Some(site_values(&site_densities(&theta.todense()), &sz()))
+    } else {
+        None
+    };
+    let SymSvd { u, s, vh, truncation_err, .. } = svd_sym(&theta, &["l", "p1"], &["p2", "r"], "bond", spec)?;
+    let spectrum = unit_spectrum(&s);
+    let bond = &vh.indices()[0];
+    let mut sectors = Vec::with_capacity(bond.n_sectors());
+    for (&q, &m) in bond.sectors().iter().zip(bond.multiplicities().iter()) {
+        sectors.push((q, m as usize));
+    }
+    if moving_right {
+        chain.sites[k + 1] = scale_bond(&vh, 0, &spectrum)?;
+        chain.sites[k] = u;
+        chain.left[k + 1] = absorb_left(&chain.left[k], &chain.sites[k], &chain.mpo[k])?;
+    } else {
+        chain.sites[k] = scale_bond(&u, 2, &spectrum)?;
+        chain.sites[k + 1] = vh;
+        chain.right[k + 1] = absorb_right(&chain.right[k + 2], &chain.sites[k + 1], &chain.mpo[k + 1])?;
+    }
+    Ok(BondUpdate {
+        sweep,
+        bond: k,
+        moving_right,
+        energy: found.eigenvalue,
+        bond_dim: spectrum.len(),
+        spectrum,
+        truncation_err,
+        sectors: Some(sectors),
+        site_sz,
+        site_sx: None,
+    })
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,21 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# src/lib.rs is a link to the Rust crate's test, which this compiles as it is.
+rattle_library(
+    name = "numpy_fixtures",
+    proved = False,
+    deps = [
+        "//num_complex",
+        "//tn_core",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "numpy_fixtures_test",
+    size = "small",
+    crate = ":numpy_fixtures",
+    o3 = True,
+    proved = False,
+    whole_program = True,
+)

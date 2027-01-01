@@ -1,0 +1,194 @@
+//! The property tests of `crates/tn-sym/tests/invariants.rs`, with their tolerances and without proptest.
+//!
+//! Where proptest draws only a symmetry and a seed, these check every case that it can draw. The others draw as many
+//! cases as proptest, from our generator.
+
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+#[cfg(test)]
+mod tests {
+    use tn_core::random::Rng;
+    use tn_sym::{Flow, Symmetry, SymmetricTensor, TensorIndex, contract, fuse_indices, split_index};
+
+    const CASES: usize = 128;
+
+    fn with_u1(n: u32) -> Symmetry {
+        Symmetry::product(Symmetry::Zn(n), Symmetry::U1).unwrap()
+    }
+
+    fn symmetries() -> Vec<Symmetry> {
+        let mut all = vec![Symmetry::U1, Symmetry::FermionParity, Symmetry::FermionicU1];
+        for n in 2..7 {
+            all.push(Symmetry::Zn(n));
+        }
+        for n in 2..5 {
+            all.push(with_u1(n));
+        }
+        all
+    }
+
+    fn bosonic_symmetries() -> Vec<Symmetry> {
+        let mut all = vec![Symmetry::U1];
+        for n in 2..5 {
+            all.push(Symmetry::Zn(n));
+        }
+        for n in 2..4 {
+            all.push(with_u1(n));
+        }
+        all
+    }
+
+    /// From -6 to 6.
+    fn charge(rng: &mut Rng) -> i64 {
+        rng.below(13) as i64 - 6
+    }
+
+    #[test]
+    fn construction_yields_sorted_unique_canonical() {
+        let mut rng = Rng::seed_from_u64(1);
+        for sym in symmetries() {
+            for _ in 0..CASES {
+                let count = 1 + rng.below(7);
+                let sectors: Vec<i64> = (0..count).map(|_| charge(&mut rng)).collect();
+                let mults: Vec<u32> = (0..count).map(|_| 1 + rng.below(3) as u32).collect();
+                let total: u32 = mults.iter().sum();
+                let idx = TensorIndex::new(sym.clone(), sectors, mults, Flow::In, "p").unwrap();
+                let s = idx.sectors();
+                assert!((1..s.len()).all(|i| s[i - 1] < s[i]), "sorted+unique");
+                assert!(s.iter().all(|&q| sym.canonicalize(q) == q), "canonical");
+                assert_eq!(idx.dim() as u32, total, "dim preserved through merge");
+            }
+        }
+    }
+
+    #[test]
+    fn dual_is_involution_on_sectors() {
+        let mut rng = Rng::seed_from_u64(2);
+        for sym in symmetries() {
+            for _ in 0..CASES {
+                let charges: Vec<i64> = (0..1 + rng.below(7)).map(|_| charge(&mut rng)).collect();
+                let idx = TensorIndex::from_charges(sym.clone(), &charges, Flow::In, "p").unwrap();
+                let dd = idx.dual().dual();
+                assert_eq!(dd.sectors(), idx.sectors());
+                assert_eq!(dd.multiplicities(), idx.multiplicities());
+                assert_eq!(dd.flow(), idx.flow());
+                assert_eq!(dd.charges(), idx.charges());
+            }
+        }
+    }
+
+    /// Every value of each part, with several of the other.
+    #[test]
+    fn product_pack_roundtrip() {
+        for q in -32768i64..32768 {
+            for other in [-32768i64, -1, 0, 1, 32767, -1 - q] {
+                for (q1, q2) in [(q, other), (other, q)] {
+                    assert_eq!(Symmetry::product_decode(Symmetry::product_encode(q1, q2)), (q1, q2));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn closing_leg_restores_conservation() {
+        let mut rng = Rng::seed_from_u64(3);
+        for sym in symmetries() {
+            for _ in 0..CASES {
+                let mut legs: Vec<(i64, Flow)> = Vec::new();
+                for _ in 0..1 + rng.below(5) {
+                    let flow = if rng.below(2) == 0 { Flow::In } else { Flow::Out };
+                    legs.push((sym.canonicalize(charge(&mut rng)), flow));
+                }
+                let net = sym.net_charge(&legs);
+                legs.push((net, Flow::Out));
+                assert!(sym.is_conserved(&legs, None));
+            }
+        }
+    }
+
+    /// The same legs as in Rust.
+    fn arb_indices(sym: &Symmetry, rank: usize, seed: u64) -> Vec<TensorIndex> {
+        let mut st = seed.wrapping_mul(0x9E3779B97F4A7C15).wrapping_add(1);
+        let mut next = move || {
+            st ^= st << 13;
+            st ^= st >> 7;
+            st ^= st << 17;
+            st
+        };
+        let mut indices = Vec::new();
+        for leg in 0..rank {
+            let n = (next() as usize % 3) + 2;
+            let mut charges = Vec::new();
+            for _ in 0..n {
+                charges.push(sym.canonicalize((next() % 5) as i64 - 2));
+            }
+            let flow = if next() % 2 == 0 { Flow::In } else { Flow::Out };
+            indices.push(TensorIndex::from_charges(sym.clone(), &charges, flow, &format!("l{leg}")).unwrap());
+        }
+        indices
+    }
+
+    fn every_block_conserves(sym: &Symmetry, t: &SymmetricTensor<f64>) -> bool {
+        t.block_keys().iter().all(|key| {
+            let legs: Vec<(i64, Flow)> = (0..key.len()).map(|i| (key[i], t.indices()[i].flow())).collect();
+            sym.is_conserved(&legs, None)
+        })
+    }
+
+    #[test]
+    fn every_stored_block_conserves() {
+        for sym in bosonic_symmetries() {
+            for seed in 0..500 {
+                let t = SymmetricTensor::<f64>::rand_normal(arb_indices(&sym, 3, seed), seed).unwrap();
+                assert!(every_block_conserves(&sym, &t));
+            }
+        }
+    }
+
+    #[test]
+    fn dense_roundtrip_is_identity() {
+        for sym in bosonic_symmetries() {
+            for seed in 0..500 {
+                let indices = arb_indices(&sym, 2, seed);
+                let t = SymmetricTensor::<f64>::rand_normal(indices.clone(), seed).unwrap();
+                let d = t.todense();
+                let back = SymmetricTensor::from_dense(&d, indices, 1e-10).unwrap();
+                assert_eq!(back.block_keys(), t.block_keys());
+                assert!((&back.todense() - &d).norm() < 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn fuse_then_split_is_identity() {
+        for sym in bosonic_symmetries() {
+            for seed in 0..300 {
+                let t = SymmetricTensor::<f64>::rand_normal(arb_indices(&sym, 3, seed), seed).unwrap();
+                let f = fuse_indices(&t, 0, 1, "f", Flow::In).unwrap();
+                let s = split_index(&f, 0).unwrap();
+                assert!((&s.todense() - &t.todense()).norm() < 1e-10);
+                assert_eq!(s.block_keys(), t.block_keys());
+            }
+        }
+    }
+
+    /// The contraction of the blocks is that of the dense tensors.
+    #[test]
+    fn densify_parity() {
+        for sym in bosonic_symmetries() {
+            for seed in 0..400u64 {
+                let a_idx = arb_indices(&sym, 3, seed);
+                let a = SymmetricTensor::<f64>::rand_normal(a_idx.clone(), seed).unwrap();
+                let extra = arb_indices(&sym, 1, seed.wrapping_add(999)).pop().unwrap().relabel("free_b");
+                let b_idx = vec![a_idx[1].flip_flow(), a_idx[2].flip_flow(), extra];
+                let b = SymmetricTensor::<f64>::rand_normal(b_idx, seed.wrapping_add(1)).unwrap();
+
+                let c = contract(&a, &b, None).unwrap();
+                let dense = tn_core::tensordot(&a.todense(), &b.todense(), &[1, 2], &[0, 1]).unwrap();
+                assert!((&c.todense() - &dense).norm() < 1e-10 * (1.0 + dense.norm()));
+                assert!(every_block_conserves(&sym, &c));
+            }
+        }
+    }
+}

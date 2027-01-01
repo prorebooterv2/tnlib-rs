@@ -1,0 +1,215 @@
+//! The simple update of an iPEPS on the square lattice with two sites, A and B, in a checkerboard, and its energy by
+//! CTMRG.
+//!
+//! Each of the four bonds between them has its own singular values. As in Vidal's form of a chain, the sites are stored
+//! without them. An update multiplies those of all outer bonds in, truncates, and divides them out again.
+//!
+//! For the Heisenberg antiferromagnet, `heisenberg_rotated_bond` turns the spins of one sublattice around. Its ground state
+//! then has the same tensor on A and B, which is what `CtmEnv`, with its single site, can take.
+
+use crate::ctmrg::{CtmConfig, CtmEnv, CtmInfo, double_layer, energy_ctm};
+use crate::ops::{kron, sm, sp, sz};
+use crate::tebd::pinv;
+use crate::tools::{first_columns, first_rows, normalized, number, scale_axis, truncation};
+use tn_core::random::RandomScalar;
+use tn_core::{Tensor, TnError, tensordot};
+use tn_linalg::{LinalgScalar, svd_truncated};
+
+/// The bonds between two neighbours: from A to the B on its right (`HAb`) or below it (`VAb`), and from B to such an A.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Bond {
+    HAb,
+    VAb,
+    HBa,
+    VBa,
+}
+
+/// The order in which `IpepsSu::evolve` updates the bonds, which is tenax's.
+pub const SU_CYCLE: [Bond; 4] = [Bond::HAb, Bond::VAb, Bond::HBa, Bond::VBa];
+
+/// Two sites with the legs (up, down, left, right, physical), and the singular values of each bond, divided by the largest.
+#[derive(Debug, Clone)]
+pub struct IpepsSu<T> {
+    pub gamma_a: Tensor<T>,
+    pub gamma_b: Tensor<T>,
+    pub h_ab: Vec<f64>,
+    pub h_ba: Vec<f64>,
+    pub v_ab: Vec<f64>,
+    pub v_ba: Vec<f64>,
+}
+
+const UP: usize = 0;
+const DOWN: usize = 1;
+const LEFT: usize = 2;
+const RIGHT: usize = 3;
+
+/// The bonds of A or B, in the order of its legs.
+fn bonds_of(is_a: bool) -> [Bond; 4] {
+    if is_a { [Bond::VBa, Bond::VAb, Bond::HBa, Bond::HAb] } else { [Bond::VAb, Bond::VBa, Bond::HAb, Bond::HBa] }
+}
+
+impl<T: LinalgScalar + RandomScalar> IpepsSu<T> {
+    /// The product of the basis state `basis` on each site, plus random numbers of size `eps`. B takes the seed after `seed`.
+    pub fn low_entanglement(d_bond: usize, d_phys: usize, basis: usize, eps: f64, seed: u64) -> Result<Self, TnError> {
+        let shape = [d_bond, d_bond, d_bond, d_bond, d_phys];
+        let site = |seed: u64| -> Result<Tensor<T>, TnError> {
+            let mut product = Tensor::zeros(&shape);
+            product.set(&[0, 0, 0, 0, basis], T::one())?;
+            Ok(normalized(&(&product + &Tensor::rand_normal(&shape, seed).scale(number(eps)))))
+        };
+        let ones = vec![1.0; d_bond];
+        Ok(IpepsSu {
+            gamma_a: site(seed)?,
+            gamma_b: site(seed.wrapping_add(1))?,
+            h_ab: ones.clone(),
+            h_ba: ones.clone(),
+            v_ab: ones.clone(),
+            v_ba: ones,
+        })
+    }
+}
+
+impl<T: LinalgScalar> IpepsSu<T> {
+    fn values(&self, bond: Bond) -> &Vec<f64> {
+        match bond {
+            Bond::HAb => &self.h_ab,
+            Bond::HBa => &self.h_ba,
+            Bond::VAb => &self.v_ab,
+            Bond::VBa => &self.v_ba,
+        }
+    }
+
+    fn set_values(&mut self, bond: Bond, values: Vec<f64>) {
+        match bond {
+            Bond::HAb => self.h_ab = values,
+            Bond::HBa => self.h_ba = values,
+            Bond::VAb => self.v_ab = values,
+            Bond::VBa => self.v_ba = values,
+        }
+    }
+
+    fn site(&self, is_a: bool) -> &Tensor<T> {
+        if is_a { &self.gamma_a } else { &self.gamma_b }
+    }
+
+    /// A site with the leg `active` at the end, and the singular values of its three other bonds multiplied in. The legs
+    /// before it are the others, in order, and the physical one.
+    fn with_outer_bonds(&self, is_a: bool, active: usize) -> Result<Tensor<T>, TnError> {
+        let mut site = self.site(is_a).clone();
+        let mut order = Vec::with_capacity(5);
+        for leg in 0..4 {
+            if leg != active {
+                site = scale_axis(&site, leg, self.values(bonds_of(is_a)[leg]));
+                order.push(leg);
+            }
+        }
+        order.extend_from_slice(&[4, active]);
+        site.permute(&order)
+    }
+
+    /// The inverse of `with_outer_bonds`, with norm 1.
+    fn without_outer_bonds(&self, site: &Tensor<T>, is_a: bool, active: usize) -> Result<Tensor<T>, TnError> {
+        let mut site = site.clone();
+        let mut place = 0;
+        let mut order = Vec::with_capacity(5);
+        for leg in 0..4 {
+            if leg == active {
+                order.push(4);
+            } else {
+                site = scale_axis(&site, place, &pinv(self.values(bonds_of(is_a)[leg])));
+                order.push(place);
+                place += 1;
+            }
+        }
+        order.push(3);
+        Ok(normalized(&site.permute(&order)?))
+    }
+
+    /// Applies a gate (o1, o2, i1, i2) to a bond, and truncates it to `max_d` states. The first site is the one on the left
+    /// or above.
+    pub fn su_step(&mut self, bond: Bond, gate: &Tensor<T>, max_d: usize) -> Result<(), TnError> {
+        let (first_is_a, leg_1, leg_2) = match bond {
+            Bond::HAb => (true, RIGHT, LEFT),
+            Bond::HBa => (false, RIGHT, LEFT),
+            Bond::VAb => (true, DOWN, UP),
+            Bond::VBa => (false, DOWN, UP),
+        };
+        let first = scale_axis(&self.with_outer_bonds(first_is_a, leg_1)?, 4, self.values(bond));
+        let second = self.with_outer_bonds(!first_is_a, leg_2)?;
+        let theta = tensordot(&first, &second, &[4], &[4])?; // (outer 1, p1, outer 2, p2)
+        let theta = tensordot(&theta, gate, &[3, 7], &[2, 3])?; // (outer 1, outer 2, o1, o2)
+        let theta = normalized(&theta.permute(&[0, 1, 2, 6, 3, 4, 5, 7])?);
+        let s = theta.shape();
+        let (m, n) = (s[0] * s[1] * s[2] * s[3], s[4] * s[5] * s[6] * s[7]);
+        let found = svd_truncated(&theta.reshape(&[m, n])?, &truncation(max_d, None))?;
+
+        // Values below 1e-12 of the largest go too.
+        let values: Vec<f64> = found.s.iter_logical().map(|x| T::widen(x)).collect();
+        let largest = values[0].max(1e-300);
+        let k = values.iter().position(|&x| x < 1e-12 * largest).unwrap_or(values.len()).max(1);
+        let left = first_columns(&found.u, k).reshape(&[s[0], s[1], s[2], s[3], k])?;
+        let right = first_rows(&found.vh, k).t().reshape(&[s[4], s[5], s[6], s[7], k])?;
+        let left = self.without_outer_bonds(&left, first_is_a, leg_1)?;
+        let right = self.without_outer_bonds(&right, !first_is_a, leg_2)?;
+        (self.gamma_a, self.gamma_b) = if first_is_a { (left, right) } else { (right, left) };
+        self.set_values(bond, values[..k].iter().map(|x| x / largest).collect());
+        Ok(())
+    }
+
+    /// Updates the four bonds in turn, until no singular value changes by `tol` or more in a cycle, or for `max_cycles`.
+    /// It gives the number of cycles, and whether they converged.
+    pub fn evolve(
+        &mut self,
+        gate: &Tensor<T>,
+        max_d: usize,
+        max_cycles: usize,
+        tol: f64,
+    ) -> Result<(usize, bool), TnError> {
+        for cycle in 0..max_cycles {
+            let mut change = 0.0f64;
+            for bond in SU_CYCLE {
+                let before = self.values(bond).clone();
+                self.su_step(bond, gate, max_d)?;
+                let after = self.values(bond);
+                for i in 0..before.len().max(after.len()) {
+                    let x = before.get(i).copied().unwrap_or(0.0);
+                    let y = after.get(i).copied().unwrap_or(0.0);
+                    change = change.max((x - y).abs());
+                }
+            }
+            if change < tol {
+                return Ok((cycle + 1, true));
+            }
+        }
+        Ok((max_cycles, false))
+    }
+
+    /// The tensor of A or B that makes up the state, with the square roots of the singular values on each leg, and norm 1.
+    pub fn physical(&self, site_a: bool) -> Result<Tensor<T>, TnError> {
+        let mut site = self.site(site_a).clone();
+        for (leg, bond) in bonds_of(site_a).into_iter().enumerate() {
+            let roots: Vec<f64> = self.values(bond).iter().map(|x| x.max(0.0).sqrt()).collect();
+            site = scale_axis(&site, leg, &roots);
+        }
+        Ok(normalized(&site))
+    }
+
+    /// The energy per site of a state with this site's tensor everywhere, so A and B have to be the same. `gate` is the
+    /// operator on two neighbours, as in `energy_ctm`.
+    pub fn ctm_energy(&self, site_a: bool, gate: &Tensor<T>, cfg: &CtmConfig) -> Result<(f64, CtmInfo), TnError> {
+        let a = self.physical(site_a)?;
+        let (env, info) = CtmEnv::converge(&double_layer(&a)?, cfg)?;
+        Ok((energy_ctm(&a, &env, gate)?, info))
+    }
+}
+
+/// S·S for two neighbours after a rotation of the second one's sublattice, −SzSz − ½(S⁺S⁺ + S⁻S⁻), as a (4, 4) matrix
+/// (Corboz, arXiv:1605.03006).
+pub fn heisenberg_rotated_bond() -> Tensor<f64> {
+    let product = |a: &Tensor<f64>, b: &Tensor<f64>, c: f64| kron(a, b).expect("both are matrices").scale(c);
+    let h = &product(&sz(), &sz(), -1.0) + &product(&sp(), &sp(), -0.5);
+    &h + &product(&sm(), &sm(), -0.5)
+}
+
+#[cfg(test)]
+mod tests;

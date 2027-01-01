@@ -1,0 +1,200 @@
+//! Matrix product operators, and how to build one from a sum of terms on one or two sites.
+//!
+//! A site has the legs (left, out, in, right), where `out` and `in` are the row and column of the operator. The bonds at
+//! the ends have dimension 1. Site 0 counts the most in the index of a dense operator.
+
+use crate::mps::Mps;
+use crate::tools::{identity, refuse};
+use tn_core::{Tensor, TnError, tensordot};
+use tn_linalg::LinalgScalar;
+use tn_mpo_plan::{Op, Span};
+
+/// An operator on a finite chain, with at least one site. Each site has rank 4.
+#[derive(Debug, Clone)]
+pub struct Mpo<T> {
+    sites: Vec<Tensor<T>>,
+}
+
+impl<T: LinalgScalar> Mpo<T> {
+    /// Only the ranks are checked. Bonds that don't fit are an error once they are contracted.
+    pub fn from_sites(sites: Vec<Tensor<T>>) -> Result<Self, TnError> {
+        if sites.is_empty() {
+            return refuse("MPO needs at least one site");
+        }
+        for k in 0..sites.len() {
+            if sites[k].ndim() != 4 {
+                return refuse(format!("MPO site {k} must be rank-4"));
+            }
+        }
+        Ok(Mpo { sites })
+    }
+
+    pub fn n_sites(&self) -> usize {
+        self.sites.len()
+    }
+
+    pub fn site(&self, k: usize) -> &Tensor<T> {
+        &self.sites[k]
+    }
+
+    /// The whole matrix, whose size is exponential in the number of sites.
+    pub fn to_dense(&self) -> Result<Tensor<T>, TnError> {
+        let first = &self.sites[0];
+        let mut all = first.reshape(&[first.shape()[1], first.shape()[2], first.shape()[3]])?;
+        for site in &self.sites[1..] {
+            // (P, Q, w) × (w, po, pi, w') → (P·d, Q·d, w')
+            let next = tensordot(&all, site, &[2], &[0])?.permute(&[0, 2, 1, 3, 4])?;
+            let s = next.shape();
+            all = next.reshape(&[s[0] * s[1], s[2] * s[3], s[4]])?;
+        }
+        let (rows, columns) = (all.shape()[0], all.shape()[1]);
+        all.reshape(&[rows, columns])
+    }
+
+    /// ⟨ψ|H|ψ⟩, which isn't divided by the state's norm.
+    pub fn expectation(&self, psi: &Mps<T>) -> Result<T, TnError> {
+        if psi.n_sites() != self.n_sites() {
+            return refuse("MPO/MPS site count mismatch");
+        }
+        let mut e = Tensor::ones(&[1, 1, 1]);
+        for k in 0..self.n_sites() {
+            e = absorb_left(&e, psi.site(k), &self.sites[k])?;
+        }
+        Ok(e.get(&[0, 0, 0]).expect("the last bonds have dimension 1"))
+    }
+}
+
+/// Takes one more site into an environment on its left. The legs of an environment are (bra, operator, ket).
+pub(crate) fn absorb_left<T: LinalgScalar>(
+    e: &Tensor<T>,
+    site: &Tensor<T>,
+    w: &Tensor<T>,
+) -> Result<Tensor<T>, TnError> {
+    let x = tensordot(e, &site.conj(), &[0], &[0])?; // (w, k, po, b')
+    let x = tensordot(&x, w, &[0, 2], &[0, 1])?; // (k, b', pi, w')
+    tensordot(&x, site, &[0, 2], &[0, 1]) // (b', w', k')
+}
+
+/// Takes one more site into an environment on its right.
+pub(crate) fn absorb_right<T: LinalgScalar>(
+    e: &Tensor<T>,
+    site: &Tensor<T>,
+    w: &Tensor<T>,
+) -> Result<Tensor<T>, TnError> {
+    let x = tensordot(&site.conj(), e, &[2], &[0])?; // (b, po, w', k')
+    let x = tensordot(&x, w, &[1, 2], &[1, 3])?; // (b, k', w, pi)
+    tensordot(&x, site, &[1, 3], &[2, 1]) // (b, w, k)
+}
+
+/// A number times a product of operators on one or two sites, which are ascending.
+struct Term<T> {
+    coeff: T,
+    ops: Vec<(usize, Tensor<T>)>,
+}
+
+/// A sum of terms on one or two sites, from which `build` makes an operator.
+pub struct AutoMpo<T> {
+    n_sites: usize,
+    d: usize,
+    terms: Vec<Term<T>>,
+}
+
+impl<T: LinalgScalar> AutoMpo<T> {
+    pub fn new(n_sites: usize, d: usize) -> Self {
+        AutoMpo { n_sites, d, terms: Vec::new() }
+    }
+
+    /// Adds `coeff` times the product of the operators, on one site or on two different ones, however far apart.
+    pub fn add_term(&mut self, coeff: T, ops: &[(usize, &Tensor<T>)]) -> Result<(), TnError> {
+        if ops.is_empty() || ops.len() > 2 {
+            return refuse("AutoMPO-lite supports 1- and 2-site terms");
+        }
+        let mut sorted: Vec<(usize, Tensor<T>)> = Vec::with_capacity(ops.len());
+        for &(site, op) in ops {
+            sorted.push((site, op.contiguous()));
+        }
+        sorted.sort_by_key(|entry| entry.0);
+        if sorted.len() == 2 && sorted[0].0 == sorted[1].0 {
+            return refuse("the two operators must act on distinct sites");
+        }
+        for (site, op) in &sorted {
+            if *site >= self.n_sites {
+                return refuse(format!("site {site} out of range (L={})", self.n_sites));
+            }
+            if op.shape() != &[self.d, self.d] {
+                return refuse(format!("operator on site {site} must be {0}×{0}", self.d));
+            }
+        }
+        self.terms.push(Term { coeff, ops: sorted });
+        Ok(())
+    }
+
+    /// The bonds have dimension 2 plus the largest number of terms that cross a bond, which makes 5 for a Heisenberg chain.
+    ///
+    /// State 0 of a bond says that no term has started, the last state that one is over, and the others are channels, which
+    /// carry a term from its first site to its second. `tn_mpo_plan` decides which operator leads from which state to which,
+    /// and proves that this gives each term once and nothing else.
+    pub fn build(&self) -> Result<Mpo<T>, TnError> {
+        let (length, d) = (self.n_sites, self.d);
+        let spans: Vec<Span> =
+            self.terms.iter().map(|term| Span { first: term.ops[0].0, last: term.ops[term.ops.len() - 1].0 }).collect();
+        // It checks the sites itself. `add_term` has done so too.
+        let Some(plan) = tn_mpo_plan::plan(length, &spans) else {
+            return refuse("a term doesn't fit on the sites");
+        };
+        let done = plan.channels + 1;
+        let one = identity(d);
+        let mut sites = vec![Site::new(done + 1, d); length];
+        for step in &plan.steps {
+            let (op, c) = match step.op {
+                Op::Identity => (&one, T::one()),
+                Op::First(t) => (&self.terms[t].ops[0].1, self.terms[t].coeff),
+                Op::Second(t) => (&self.terms[t].ops[1].1, T::one()),
+            };
+            sites[step.site].add(step.left, step.right, op, c);
+        }
+        let mut cut = Vec::with_capacity(length);
+        for (k, site) in sites.iter().enumerate() {
+            let rows = if k == 0 { 0..1 } else { 0..done + 1 };
+            let columns = if k + 1 == length { done..done + 1 } else { 0..done + 1 };
+            cut.push(site.part(rows, columns)?);
+        }
+        Mpo::from_sites(cut)
+    }
+}
+
+/// A site of an operator, with bonds of dimension `r` on both sides.
+#[derive(Clone)]
+struct Site<T> {
+    r: usize,
+    d: usize,
+    elements: Vec<T>,
+}
+
+impl<T: LinalgScalar> Site<T> {
+    fn new(r: usize, d: usize) -> Self {
+        Site { r, d, elements: vec![T::zero(); r * d * d * r] }
+    }
+
+    /// Adds `c` times the operator between two states of the bonds.
+    fn add(&mut self, row: usize, column: usize, op: &Tensor<T>, c: T) {
+        assert!(row < self.r && column < self.r);
+        let mut at = row * self.d * self.d * self.r + column;
+        for x in op.iter_logical() {
+            self.elements[at] = self.elements[at] + c * x;
+            at += self.r;
+        }
+    }
+
+    fn part(&self, rows: std::ops::Range<usize>, columns: std::ops::Range<usize>) -> Result<Tensor<T>, TnError> {
+        let shape = [rows.len(), self.d, self.d, columns.len()];
+        let mut data = Vec::new();
+        for line in rows.start * self.d * self.d..rows.end * self.d * self.d {
+            data.extend_from_slice(&self.elements[line * self.r + columns.start..line * self.r + columns.end]);
+        }
+        Tensor::from_vec(data, &shape)
+    }
+}
+
+#[cfg(test)]
+mod tests;

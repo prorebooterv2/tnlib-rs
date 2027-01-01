@@ -1,0 +1,69 @@
+use super::*;
+use crate::testing::{bound, deviation, error};
+use num_complex::Complex64;
+use tn_core::{Tensor, matmul};
+
+/// Columns of `numbers` as the rows of a tensor.
+fn rows(n: usize, numbers: &Numbers<f64>) -> Tensor<Complex64> {
+    Tensor::from_vec(numbers.clone().into_scalars(), &[n, n]).unwrap()
+}
+
+/// A random Hessenberg matrix, whose size stays about 1.
+fn hessenberg(n: usize, seed: u64) -> Numbers<f64> {
+    let random = Tensor::<Complex64>::rand_normal(&[n, n], seed);
+    let mut h = Numbers::from_scalars(random.contiguous_slice().unwrap());
+    for j in 0..n {
+        for i in (j + 2).min(n)..n {
+            h.view_mut().set(j * n + i, zero());
+        }
+    }
+    h
+}
+
+#[test]
+fn triangular_and_similar() {
+    // From 65 on, the shifts are chased together.
+    for n in [1usize, 2, 3, 10, 64, 65, 66, 100, 200, 333] {
+        let h = hessenberg(n, 3);
+        let (mut t, mut z) = (h.clone(), identity(n));
+        decompose(n, &mut t, &mut z, &mut Workspace::new()).unwrap();
+        for j in 0..n {
+            for i in j + 1..n {
+                assert!(t.view().get(j * n + i) == zero(), "{n}: row {i}, column {j}");
+            }
+        }
+        // H = Z T Zᴴ. Transposed, as the rows here are columns there: Hᵀ = conj(Z) Tᵀ Zᵀ.
+        let (h, t, z) = (rows(n, &h), rows(n, &t), rows(n, &z));
+        let found = matmul(&matmul(&z.conj().t(), &t).unwrap(), &z).unwrap();
+        let limit = bound::<Complex64>(n, n);
+        let (rest, deviation) = (error(&h, &found), deviation(&z));
+        assert!(rest <= limit && deviation <= limit, "{n}: {rest:e}, Z {deviation:e}");
+    }
+}
+
+#[test]
+fn too_few_sweeps_are_an_error() {
+    let mut t = hessenberg(6, 1);
+    assert_eq!(single_shift_within(0, 6, &mut t, &mut identity(6)), Err(SvdError::NoConvergence));
+}
+
+/// Only the limits stop these. In the large one, the window for early deflation reaches its limit.
+#[test]
+fn a_nan_is_an_error_and_not_a_hang() {
+    for n in [6usize, 100] {
+        let mut t = hessenberg(n, 1);
+        t.view_mut().set((n - 2) * n + n - 1, Number::real(f64::NAN));
+        let found = decompose(n, &mut t, &mut identity(n), &mut Workspace::new());
+        assert_eq!(found, Err(SvdError::NoConvergence));
+    }
+}
+
+#[test]
+fn square_roots() {
+    for (re, im) in [(4.0, 0.0), (-4.0, 0.0), (0.0, 2.0), (0.0, -2.0), (3.0, -4.0), (-3.0, 4.0), (-1.0, 1e-200)] {
+        let z = Number { re, im };
+        let root = square_root(z);
+        let rest = root * root - z;
+        assert!(rest.square().sqrt() <= 1e-15 * z.square().sqrt(), "{re} {im}");
+    }
+}

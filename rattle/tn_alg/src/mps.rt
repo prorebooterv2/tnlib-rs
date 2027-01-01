@@ -1,0 +1,179 @@
+//! Matrix product states of finite chains, without symmetry.
+//!
+//! A site has the legs (left, physical, right). The bonds at the ends have dimension 1. Site 0 counts the most in the
+//! index of a state vector.
+
+use crate::tools::{adjoint, number, real, refuse};
+use tn_core::random::RandomScalar;
+use tn_core::{Tensor, TnError, tensordot};
+use tn_linalg::{LinalgScalar, qr};
+
+/// A state of a finite chain, with at least one site. Each site has rank 3.
+#[derive(Debug, Clone)]
+pub struct Mps<T> {
+    sites: Vec<Tensor<T>>,
+}
+
+/// `d` to the power `n`, or `most` if that is less.
+fn power_up_to(d: usize, n: usize, most: usize) -> usize {
+    let mut power = 1usize;
+    for _ in 0..n {
+        if power >= most || d <= 1 {
+            break;
+        }
+        power = power.saturating_mul(d);
+    }
+    if d == 0 && n > 0 { 0 } else { power.min(most) }
+}
+
+impl<T: RandomScalar> Mps<T> {
+    /// Standard normal numbers. The bonds have dimension `chi`, or less near the ends if fewer states are enough there.
+    /// Site `k` takes the seed `seed + k`.
+    pub fn random(n_sites: usize, d: usize, chi: usize, seed: u64) -> Result<Self, TnError> {
+        if n_sites == 0 {
+            return refuse("MPS needs at least one site");
+        }
+        let mut sites = Vec::with_capacity(n_sites);
+        let mut left = 1;
+        for k in 0..n_sites {
+            let right = if k + 1 == n_sites {
+                1
+            } else {
+                power_up_to(d, k + 1, chi).min(power_up_to(d, n_sites - k - 1, chi))
+            };
+            sites.push(Tensor::rand_normal(&[left, d, right], seed.wrapping_add(k as u64)));
+            left = right;
+        }
+        Ok(Mps { sites })
+    }
+}
+
+impl<T: LinalgScalar> Mps<T> {
+    /// The product of the basis states with these numbers, one for each site.
+    pub fn product_state(d: usize, basis: &[usize]) -> Result<Self, TnError> {
+        if basis.is_empty() {
+            return refuse("MPS needs at least one site");
+        }
+        let mut sites = Vec::with_capacity(basis.len());
+        for &b in basis {
+            if b >= d {
+                return refuse(format!("basis index {b} out of range for d={d}"));
+            }
+            let mut site = Tensor::zeros(&[1, d, 1]);
+            site.set(&[0, b, 0], T::one())?;
+            sites.push(site);
+        }
+        Ok(Mps { sites })
+    }
+
+    /// Only the ranks are checked. Bonds that don't fit are an error once they are contracted.
+    pub fn from_sites(sites: Vec<Tensor<T>>) -> Result<Self, TnError> {
+        if sites.is_empty() {
+            return refuse("MPS needs at least one site");
+        }
+        for k in 0..sites.len() {
+            if sites[k].ndim() != 3 {
+                return refuse(format!("site {k} must be rank-3"));
+            }
+        }
+        Ok(Mps { sites })
+    }
+
+    pub fn n_sites(&self) -> usize {
+        self.sites.len()
+    }
+
+    pub fn site(&self, k: usize) -> &Tensor<T> {
+        &self.sites[k]
+    }
+
+    /// The caller keeps the rank at 3.
+    pub(crate) fn set_site(&mut self, k: usize, site: Tensor<T>) {
+        self.sites[k] = site;
+    }
+
+    /// The dimension of the bond to the right of each site.
+    pub fn bond_dims(&self) -> Vec<usize> {
+        self.sites.iter().map(|s| s.shape()[2]).collect()
+    }
+
+    /// The state vector, whose length is exponential in the number of sites.
+    pub fn to_dense(&self) -> Result<Tensor<T>, TnError> {
+        let mut all = self.sites[0].clone();
+        for site in &self.sites[1..] {
+            // (1, P, r) × (r, d, r') → (1, P·d, r')
+            let next = tensordot(&all, site, &[2], &[0])?;
+            let (p, d, r) = (next.shape()[1], next.shape()[2], next.shape()[3]);
+            all = next.reshape(&[1, p * d, r])?;
+        }
+        let n = all.shape()[1];
+        all.reshape(&[n])
+    }
+
+    /// The inner product, which conjugates `self`.
+    pub fn overlap(&self, other: &Mps<T>) -> Result<T, TnError> {
+        if self.n_sites() != other.n_sites() {
+            return refuse("overlap needs equal site counts");
+        }
+        // The legs are (bra, ket).
+        let mut e = Tensor::ones(&[1, 1]);
+        for k in 0..self.n_sites() {
+            let half = tensordot(&e, &self.sites[k].conj(), &[0], &[0])?;
+            e = tensordot(&half, &other.sites[k], &[0, 1], &[0, 1])?;
+        }
+        Ok(e.get(&[0, 0]).expect("the last bond has dimension 1"))
+    }
+
+    pub fn norm(&self) -> Result<f64, TnError> {
+        Ok(real(self.overlap(self)?).max(0.0).sqrt())
+    }
+
+    /// Makes the columns of each site but the last orthonormal, by QR. The state stays the same.
+    pub fn canonicalize_left(&mut self) -> Result<(), TnError> {
+        for k in 0..self.n_sites() - 1 {
+            let (q, r) = split_right(&self.sites[k])?;
+            self.sites[k] = q;
+            self.sites[k + 1] = tensordot(&r, &self.sites[k + 1], &[1], &[0])?;
+        }
+        Ok(())
+    }
+
+    /// Makes the rows of each site but the first orthonormal, by QR. The state stays the same.
+    pub fn canonicalize_right(&mut self) -> Result<(), TnError> {
+        for k in (1..self.n_sites()).rev() {
+            let (l, q) = split_left(&self.sites[k])?;
+            self.sites[k] = q;
+            self.sites[k - 1] = tensordot(&self.sites[k - 1], &l, &[2], &[0])?;
+        }
+        Ok(())
+    }
+
+    /// Divides the first site by the state's norm.
+    pub fn normalize(&mut self) -> Result<(), TnError> {
+        let norm = self.norm()?;
+        if norm == 0.0 {
+            return refuse("cannot normalize the zero state");
+        }
+        self.sites[0] = self.sites[0].scale(number(1.0 / norm));
+        Ok(())
+    }
+}
+
+/// A site as a site with orthonormal columns, and a matrix on its right.
+pub(crate) fn split_right<T: LinalgScalar>(site: &Tensor<T>) -> Result<(Tensor<T>, Tensor<T>), TnError> {
+    let (l, d, r) = (site.shape()[0], site.shape()[1], site.shape()[2]);
+    let found = qr(&site.reshape(&[l * d, r])?)?;
+    let k = found.q.shape()[1];
+    Ok((found.q.reshape(&[l, d, k])?, found.r))
+}
+
+/// A site as a matrix, and a site with orthonormal rows on its right.
+pub(crate) fn split_left<T: LinalgScalar>(site: &Tensor<T>) -> Result<(Tensor<T>, Tensor<T>), TnError> {
+    let (l, d, r) = (site.shape()[0], site.shape()[1], site.shape()[2]);
+    let found = qr(&adjoint(&site.reshape(&[l, d * r])?))?;
+    let k = found.q.shape()[1];
+    Ok((adjoint(&found.r), adjoint(&found.q).reshape(&[k, d, r])?))
+}
+
+#[cfg(test)]
+mod tests;

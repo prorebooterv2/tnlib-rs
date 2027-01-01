@@ -1,0 +1,8 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+# Building this proves it. See ../PROOFS.md.
+rattle_library(
+    name = "tn_mpo_plan",
+    visibility = ["//visibility:public"],
+    deps = ["@rattle//library/std"],
+)

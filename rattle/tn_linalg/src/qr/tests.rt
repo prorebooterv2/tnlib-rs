@@ -1,0 +1,61 @@
+use super::*;
+use crate::testing::*;
+use num_complex::{Complex32, Complex64};
+use tn_core::random::RandomScalar;
+use tn_core::{Tensor, matmul};
+
+fn check<T: LinalgScalar>(name: &str, a: &Tensor<T>) {
+    let (m, n) = (a.shape()[0], a.shape()[1]);
+    let k = m.min(n);
+    let Factors { q, r } = decompose(m, n, a.contiguous_slice().unwrap());
+    let (q, r) = (Tensor::from_vec(q, &[m, k]).unwrap(), Tensor::from_vec(r, &[k, n]).unwrap());
+    for i in 0..k {
+        for j in 0..i {
+            assert!(r.get(&[i, j]).unwrap() == T::zero(), "{name}: R isn't triangular");
+        }
+        assert!(r.get(&[i, i]).unwrap().into_parts().1 == T::zero().into_parts().1, "{name}: R's diagonal");
+    }
+    let (rest, deviation) = (error(a, &matmul(&q, &r).unwrap()), deviation(&adjoint(&q)));
+    let limit = bound::<T>(m, n);
+    assert!(
+        rest <= limit && deviation <= limit,
+        "{} {name}, {m} by {n}: error {rest:e}, Q {deviation:e}, but the bound is {limit:e}",
+        T::NAME
+    );
+}
+
+fn check_shapes<T: LinalgScalar + RandomScalar>() {
+    for (m, n) in SHAPES {
+        for (name, a) in special::<T>(m, n) {
+            check(name, &a);
+        }
+        for (name, values) in known_values(m.min(n), T::Part::epsilon() > 1e-10) {
+            check(name, &with_values::<T>(m, n, &values, 5));
+        }
+    }
+}
+
+#[test]
+fn every_type_of_matrix() {
+    check_shapes::<f32>();
+    check_shapes::<f64>();
+    check_shapes::<Complex32>();
+    check_shapes::<Complex64>();
+}
+
+#[test]
+fn numbers_near_the_ends_of_the_range() {
+    let a = Tensor::<f64>::rand_normal(&[60, 50], 1);
+    for size in [1e300, 1e-290] {
+        check("range", &a.scale(size));
+    }
+}
+
+/// As faer does, this gives an answer, though it means nothing.
+#[test]
+fn a_nan_spreads() {
+    let mut a = Tensor::<f64>::rand_normal(&[60, 50], 1);
+    a.set(&[3, 0], f64::NAN).unwrap();
+    let Factors { q, .. } = decompose(60, 50, a.contiguous_slice().unwrap());
+    assert!(q.iter().any(|x| x.is_nan()));
+}

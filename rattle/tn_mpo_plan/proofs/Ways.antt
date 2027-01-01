@@ -1,0 +1,144 @@
+-- Which ways each part of the plan's list of steps gives, from a state at a site.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.tn_mpo_plan.specs use ways
+from Rattle.tn_mpo_plan.specs.Routes use idle, passes
+from Rattle.tn_mpo_plan.types use Identity, Op, Step
+from native.Bool use eqb
+from std.Bool use cond, ◌&&◌
+from std.List use List, [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub After : Type 0
+After = ℕ → List (List Op)
+
+abbrev pub on : Op → List (List Op) → List (List Op)
+on op = map λ ops. op ∷ ops
+
+pub ways-append : (one other : List Step) (site state : ℕ) (after : After)
+    → ways (one ++ other) site state after
+      ≡ ways one site state after ++ ways other site state after
+ways-append [] _ _ _ _ = refl
+ways-append (step ∷ one) other site state after =
+    let here : List (List Op) =
+      cond (eqb step.site site && eqb step.left state) (on step.op (after step.right)) [] in
+    ap (λ rest. here ++ rest) (ways-append one other site state after)
+    ∙ sym (append_assoc here (ways one site state after) (ways other site state after))
+
+-- The first step doesn't start here.
+pub skip : (step : Step) (rest : List Step) (site state : ℕ) (after : After)
+    → (step.site ≢ site) ⊎ (step.left ≢ state)
+    → ways (step ∷ rest) site state after ≡ ways rest site state after
+skip step rest site state after apart = grind
+
+pub take_it : (step : Step) (rest : List Step) (site state : ℕ) (after : After)
+    → step.site ≡ site
+    → step.left ≡ state
+    → ways rest site state after ≡ []
+    → ways (step ∷ rest) site state after ≡ on step.op (after step.right)
+take_it step rest site state after here from_it none =
+    grind (append-nil (on step.op (after step.right)))
+
+-- The step of a path that stays in a state and does nothing.
+abbrev waits : (state site : ℕ) → Step
+waits state site = record { site = site; left = state; right = state; op = Identity }
+
+pub idle-other : (final count start site state : ℕ) (after : After)
+    → state ≢ 0
+    → state ≢ final
+    → ways (idle final count start) site state after ≡ []
+idle-other _ zero _ _ _ _ _ _ = refl
+idle-other final (suc count) start site state after not_first not_final =
+    skip (waits 0 start) (waits final start ∷ idle final count (suc start)) site state after
+      (inr λ same. not_first (sym same))
+    ∙ skip (waits final start) (idle final count (suc start)) site state after
+        (inr λ same. not_final (sym same))
+    ∙ idle-other final count (suc start) site state after not_first not_final
+
+pub idle-before : (final count start site state : ℕ) (after : After)
+    → site < start
+    → ways (idle final count start) site state after ≡ []
+idle-before _ zero _ _ _ _ _ = refl
+idle-before final (suc count) start site state after before =
+    skip (waits 0 start) (waits final start ∷ idle final count (suc start)) site state after
+      (inl λ same. absurd omega)
+    ∙ skip (waits final start) (idle final count (suc start)) site state after
+        (inl λ same. absurd omega)
+    ∙ idle-before final count (suc start) site state after omega
+
+pub idle-first : (final count start site : ℕ) (after : After)
+    → 0 < final
+    → start ≤ site
+    → site < start + count
+    → ways (idle final count start) site 0 after ≡ on Identity (after 0)
+idle-first _ zero _ _ _ _ from to = absurd omega
+idle-first final (suc count) start site after positive from to =
+    let cases : (start ≡ site) ⊎ (suc start ≤ site) = omega in
+    elim cases [
+      | inl here ↦
+          take_it (waits 0 start) (waits final start ∷ idle final count (suc start)) site 0 after
+            here refl
+            (skip (waits final start) (idle final count (suc start)) site 0 after
+                (inr λ same. absurd omega)
+              ∙ idle-before final count (suc start) site 0 after omega)
+      | inr later ↦
+          skip (waits 0 start) (waits final start ∷ idle final count (suc start)) site 0 after
+            (inl λ same. absurd omega)
+          ∙ skip (waits final start) (idle final count (suc start)) site 0 after
+              (inl λ same. absurd omega)
+          ∙ idle-first final count (suc start) site after positive later omega
+    ]
+
+pub idle-final : (final count start site : ℕ) (after : After)
+    → 0 < final
+    → start ≤ site
+    → site < start + count
+    → ways (idle final count start) site final after ≡ on Identity (after final)
+idle-final _ zero _ _ _ _ from to = absurd omega
+idle-final final (suc count) start site after positive from to =
+    let cases : (start ≡ site) ⊎ (suc start ≤ site) = omega in
+    elim cases [
+      | inl here ↦
+          skip (waits 0 start) (waits final start ∷ idle final count (suc start)) site final after
+            (inr λ same. absurd omega)
+          ∙ take_it (waits final start) (idle final count (suc start)) site final after here refl
+              (idle-before final count (suc start) site final after omega)
+      | inr later ↦
+          skip (waits 0 start) (waits final start ∷ idle final count (suc start)) site final after
+            (inl λ same. absurd omega)
+          ∙ skip (waits final start) (idle final count (suc start)) site final after
+              (inl λ same. absurd omega)
+          ∙ idle-final final count (suc start) site after positive later omega
+    ]
+
+pub passes-other : (own count start site state : ℕ) (after : After)
+    → own ≢ state
+    → ways (passes own count start) site state after ≡ []
+passes-other _ zero _ _ _ _ _ = refl
+passes-other own (suc count) start site state after other =
+    skip _ _ site state after (inr other)
+    ∙ passes-other own count (suc start) site state after other
+
+pub passes-outside : (own count start site state : ℕ) (after : After)
+    → (site < start) ⊎ (start + count ≤ site)
+    → ways (passes own count start) site state after ≡ []
+passes-outside _ zero _ _ _ _ _ = refl
+passes-outside own (suc count) start site state after outside =
+    skip _ _ site state after (inl λ same. absurd omega)
+    ∙ passes-outside own count (suc start) site state after omega
+
+pub passes-inside : (own count start site : ℕ) (after : After)
+    → start ≤ site
+    → site < start + count
+    → ways (passes own count start) site own after ≡ on Identity (after own)
+passes-inside _ zero _ _ _ from to = absurd omega
+passes-inside own (suc count) start site after from to =
+    let cases : (start ≡ site) ⊎ (suc start ≤ site) = omega in
+    elim cases [
+      | inl here ↦
+          take_it _ _ site own after here refl
+            (passes-outside own count (suc start) site own after (inl omega))
+      | inr later ↦
+          skip _ _ site own after (inl λ same. absurd omega)
+          ∙ passes-inside own count (suc start) site after later omega
+    ]

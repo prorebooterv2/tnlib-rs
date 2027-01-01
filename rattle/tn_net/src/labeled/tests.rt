@@ -1,0 +1,85 @@
+//! The Rust crate's tests, with their tolerances, and at the end some of our own.
+
+use super::*;
+use tn_core::matmul;
+
+fn lt(data: Vec<f64>, shape: &[usize], labels: &[&str]) -> LabeledTensor<f64> {
+    LabeledTensor::new(Tensor::from_vec(data, shape).unwrap(), labels).unwrap()
+}
+
+#[test]
+fn contract_shared_label_is_matmul() {
+    let a = lt(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[2, 3], &["i", "j"]);
+    let b = lt((0..12).map(|x| x as f64).collect(), &[3, 4], &["j", "k"]);
+    let c = contract(&[&a, &b], None).unwrap();
+    assert_eq!(c.labels(), &["i".to_string(), "k".to_string()]);
+    let m = matmul(a.tensor(), b.tensor()).unwrap();
+    assert!((&m - c.tensor()).norm() < 1e-12);
+}
+
+#[test]
+fn output_order_is_first_appearance_and_overridable() {
+    let a = lt(vec![0.0; 6], &[2, 3], &["x", "s"]);
+    let b = lt(vec![0.0; 12], &[3, 4], &["s", "y"]);
+    let c = contract(&[&a, &b], None).unwrap();
+    assert_eq!(c.labels(), &["x".to_string(), "y".to_string()]);
+    let c2 = contract(&[&a, &b], Some(&["y", "x"])).unwrap();
+    assert_eq!(c2.labels(), &["y".to_string(), "x".to_string()]);
+    assert_eq!(c2.tensor().shape(), &[4, 2]);
+}
+
+#[test]
+fn hyper_label_and_outer_product() {
+    let p = lt(vec![1.0, 2.0], &[2], &["i"]);
+    let q = lt(vec![3.0, 4.0], &[2], &["i"]);
+    let r = lt(vec![5.0, 6.0], &[2], &["i"]);
+    let s = contract(&[&p, &q, &r], None).unwrap();
+    assert_eq!(s.tensor().ndim(), 0);
+    // 1·3·5 + 2·4·6
+    assert_eq!(s.tensor().get(&[]), Some(63.0));
+
+    let u = lt(vec![1.0, 2.0], &[2], &["a"]);
+    let v = lt(vec![10.0, 20.0, 30.0], &[3], &["b"]);
+    let o = contract(&[&u, &v], None).unwrap();
+    assert_eq!(o.tensor().shape(), &[2, 3]);
+    assert_eq!(o.tensor().get(&[1, 2]), Some(60.0));
+}
+
+#[test]
+fn relabel_and_multichar_labels() {
+    let a = lt(vec![0.0; 6], &[2, 3], &["left", "phys"]);
+    let b = a.relabel(&[("phys", "sigma")]).unwrap();
+    assert_eq!(b.labels(), &["left".to_string(), "sigma".to_string()]);
+    assert!(a.relabel(&[("nope", "x")]).is_err());
+}
+
+#[test]
+fn construction_and_output_errors() {
+    let t = Tensor::<f64>::zeros(&[2, 3]);
+    assert!(LabeledTensor::new(t.clone(), &["i"]).is_err());
+    assert!(LabeledTensor::new(t.clone(), &["i", "i"]).is_err());
+    let a = LabeledTensor::new(t, &["i", "j"]).unwrap();
+    assert!(contract(&[&a], Some(&["z"])).is_err());
+}
+
+// ---- Our own
+
+#[test]
+fn takes_62_labels_and_no_more() {
+    let vectors: Vec<LabeledTensor<f64>> =
+        (0..63).map(|i| lt(vec![2.0], &[1], &[format!("l{i}").as_str()])).collect();
+    let ops: Vec<&LabeledTensor<f64>> = vectors.iter().collect();
+    let all = contract(&ops[..62], None).unwrap();
+    assert_eq!(all.tensor().ndim(), 62);
+    assert_eq!(all.tensor().sum(), 2f64.powi(62));
+    assert!(contract(&ops, None).is_err());
+    assert!(contract::<f64>(&[], None).is_err());
+}
+
+#[test]
+fn output_labels_are_summed_over_or_repeated() {
+    let a = lt(vec![1.0, 2.0, 3.0, 4.0], &[2, 2], &["i", "j"]);
+    let rows = contract(&[&a], Some(&["i"])).unwrap();
+    assert_eq!(rows.tensor().get(&[1]), Some(7.0));
+    assert!(contract(&[&a], Some(&["i", "i"])).is_err());
+}

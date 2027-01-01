@@ -1,0 +1,143 @@
+//! Tensors whose axes have labels, and contractions over the labels that they share.
+
+use crate::refuse;
+use tn_core::{GemmScalar, Scalar, Tensor, TnError, einsum};
+
+/// A tensor with a label for each axis. No label occurs twice. The type has no bound on `T`, for the reason that `Tensor`
+/// has none.
+#[derive(Debug, Clone)]
+pub struct LabeledTensor<T> {
+    tensor: Tensor<T>,
+    labels: Vec<String>,
+}
+
+fn check_labels(labels: &[String], rank: usize) -> Result<(), TnError> {
+    if labels.len() != rank {
+        return refuse(format!("{} labels for a rank-{rank} tensor", labels.len()));
+    }
+    for i in 0..labels.len() {
+        if labels[..i].contains(&labels[i]) {
+            return refuse(format!("duplicate label '{}' on one tensor", labels[i]));
+        }
+    }
+    Ok(())
+}
+
+impl<T: Scalar> LabeledTensor<T> {
+    pub fn new(tensor: Tensor<T>, labels: &[&str]) -> Result<Self, TnError> {
+        Self::with_labels(tensor, labels.iter().map(|l| l.to_string()).collect())
+    }
+
+    pub(crate) fn with_labels(tensor: Tensor<T>, labels: Vec<String>) -> Result<Self, TnError> {
+        check_labels(&labels, tensor.ndim())?;
+        Ok(LabeledTensor { tensor, labels })
+    }
+
+    pub fn tensor(&self) -> &Tensor<T> {
+        &self.tensor
+    }
+
+    pub fn labels(&self) -> &[String] {
+        &self.labels
+    }
+
+    pub(crate) fn into_tensor(self) -> Tensor<T> {
+        self.tensor
+    }
+
+    /// Replaces the first label of each pair by the second, all at once. So two labels can be exchanged. Each first label has
+    /// to be one of this tensor's, and no two pairs can have the same.
+    pub fn relabel(&self, map: &[(&str, &str)]) -> Result<Self, TnError> {
+        let mut labels = self.labels.clone();
+        for i in 0..map.len() {
+            let (old, new) = map[i];
+            if map[..i].iter().any(|pair| pair.0 == old) {
+                return refuse(format!("label '{old}' renamed twice"));
+            }
+            match self.labels.iter().position(|l| l.as_str() == old) {
+                Some(at) => labels[at] = new.to_string(),
+                None => return refuse(format!("no label '{old}' to rename")),
+            }
+        }
+        Self::with_labels(self.tensor.clone(), labels)
+    }
+}
+
+/// The characters that `einsum` takes as labels.
+const LETTERS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+
+/// The distinct labels of a network, in the order of their first occurrence, and on how many tensors each is.
+struct Labels<'a> {
+    names: Vec<&'a str>,
+    counts: Vec<usize>,
+}
+
+impl<'a> Labels<'a> {
+    fn find(&self, label: &str) -> Option<usize> {
+        self.names.iter().position(|name| *name == label)
+    }
+
+    fn add(&mut self, label: &'a str) -> Result<usize, TnError> {
+        if let Some(i) = self.find(label) {
+            self.counts[i] += 1;
+            return Ok(i);
+        }
+        if self.names.len() == LETTERS.len() {
+            return refuse("more than 62 distinct labels in one network".to_string());
+        }
+        self.names.push(label);
+        self.counts.push(1);
+        Ok(self.names.len() - 1)
+    }
+}
+
+/// Contracts any number of tensors over the labels that they share.
+///
+/// A label that several tensors have is summed over, and one that only one has is an axis of the result. Those are in the
+/// order of their first occurrence. With `output_labels`, those are the result's, and all others are summed over.
+pub fn contract<T: GemmScalar>(
+    ops: &[&LabeledTensor<T>],
+    output_labels: Option<&[&str]>,
+) -> Result<LabeledTensor<T>, TnError> {
+    if ops.is_empty() {
+        return refuse("contract needs at least one tensor".to_string());
+    }
+    let mut known = Labels { names: Vec::new(), counts: Vec::new() };
+    let mut subscripts = String::new();
+    for i in 0..ops.len() {
+        if i > 0 {
+            subscripts.push(',');
+        }
+        for label in &ops[i].labels {
+            let letter = known.add(label)?;
+            subscripts.push(LETTERS[letter] as char);
+        }
+    }
+    let output = output_places(&known, output_labels)?;
+    subscripts.push_str("->");
+    let mut labels = Vec::with_capacity(output.len());
+    for &i in &output {
+        subscripts.push(LETTERS[i] as char);
+        labels.push(known.names[i].to_string());
+    }
+    let tensors: Vec<&Tensor<T>> = ops.iter().map(|op| &op.tensor).collect();
+    LabeledTensor::with_labels(einsum(&subscripts, &tensors)?, labels)
+}
+
+/// The places of the result's labels in the list of all.
+fn output_places(known: &Labels<'_>, wanted: Option<&[&str]>) -> Result<Vec<usize>, TnError> {
+    let Some(wanted) = wanted else {
+        return Ok((0..known.names.len()).filter(|&i| known.counts[i] == 1).collect());
+    };
+    let mut places = Vec::with_capacity(wanted.len());
+    for &label in wanted {
+        match known.find(label) {
+            Some(i) => places.push(i),
+            None => return refuse(format!("output label '{label}' not in inputs")),
+        }
+    }
+    Ok(places)
+}
+
+#[cfg(test)]
+mod tests;

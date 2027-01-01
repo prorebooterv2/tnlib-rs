@@ -1,0 +1,344 @@
+//! The Rust crate's tests, with their tolerances, and some of our own.
+
+use super::*;
+use crate::ops::{sm, sp, sz};
+use crate::testing::{in_other_bases, ising_magnetization_tensor};
+use crate::trg::{ising_beta_critical, ising_tensor};
+use num_complex::Complex64;
+
+/// The site is a product of four vectors, so the environment is known for any wiring of the legs.
+#[test]
+fn rank1_asymmetric_bulk_is_exact() {
+    let x = [1.0, 0.4, -0.2];
+    let y = [0.9, 0.7, 0.1];
+    let z = [1.1, -0.3, 0.5];
+    let w = [0.8, 0.6, -0.4];
+    let n = 3;
+    let mut a = Tensor::<f64>::zeros(&[n, n, n, n]);
+    let imp = Tensor::<f64>::rand_normal(&[n, n, n, n], 3);
+    for u in 0..n {
+        for d in 0..n {
+            for l in 0..n {
+                for r in 0..n {
+                    a.set(&[u, d, l, r], x[u] * y[d] * z[l] * w[r]).unwrap();
+                }
+            }
+        }
+    }
+    let mut num = 0.0;
+    let mut den = 0.0;
+    for u in 0..n {
+        for d in 0..n {
+            for l in 0..n {
+                for r in 0..n {
+                    let wgt = y[u] * x[d] * w[l] * z[r];
+                    num += imp.get(&[u, d, l, r]).unwrap() * wgt;
+                    den += a.get(&[u, d, l, r]).unwrap() * wgt;
+                }
+            }
+        }
+    }
+    let exact = num / den;
+    let cfg = CtmConfig { chi: 6, max_iter: 100, conv_tol: 1e-13, ..Default::default() };
+    let (env, info) = CtmEnv::converge(&a, &cfg).unwrap();
+    assert!(info.converged);
+    let got = env.expect_bulk(&a, &imp).unwrap();
+    assert!((got - exact).abs() < 1e-10, "rank-1 observable {got} != exact {exact}");
+}
+
+fn yang(beta: f64) -> f64 {
+    (1.0 - (2.0 * beta).sinh().powi(-4)).powf(0.125)
+}
+
+/// Below the critical temperature, |m| = (1 − sinh(2β)⁻⁴)^(1/8) (Yang 1952).
+#[test]
+fn ising_ctm_magnetization_matches_yang_exact() {
+    let beta = 0.5;
+    let a = ising_tensor(beta, 1.0).unwrap();
+    let imp = ising_magnetization_tensor(beta);
+    let exact = yang(beta);
+    // Above it, m = 0.
+    let beta2 = 0.3;
+    assert!(beta2 < ising_beta_critical());
+    let a2 = ising_tensor(beta2, 1.0).unwrap();
+    let imp2 = ising_magnetization_tensor(beta2);
+    for projector in [ProjectorMethod::Svd, ProjectorMethod::Eigh] {
+        let cfg = CtmConfig { chi: 16, max_iter: 300, conv_tol: 1e-12, projector, ..Default::default() };
+        let (env, info) = CtmEnv::converge(&a, &cfg).unwrap();
+        assert!(info.converged || info.sv_diff < 1e-4, "CTM neither converged nor plateaued sanely: {info:?}");
+        let m = env.expect_bulk(&a, &imp).unwrap().abs();
+        let errv = (m - exact).abs();
+        println!("{projector:?} beta={beta}: |m| = {m:.10}, Yang = {exact:.10}, err = {errv:.2e} ({info:?})");
+        assert!(errv < 1e-6, "magnetization err {errv:.2e} exceeds 1e-6");
+        if projector == ProjectorMethod::Svd {
+            assert!(info.converged && errv < 1e-12, "{info:?}, err {errv:.2e}");
+        }
+
+        let (env2, info2) = CtmEnv::converge(&a2, &cfg).unwrap();
+        assert!(info2.converged || info2.sv_diff < 1e-4, "{info2:?}");
+        let m2 = env2.expect_bulk(&a2, &imp2).unwrap().abs();
+        println!("{projector:?} beta={beta2}: |m| = {m2:.2e}");
+        assert!(m2 < 1e-6, "disordered-phase m {m2:.2e} not ~0");
+    }
+
+    // With the corners alone, the bonds keep a dimension of 2, so the error is 2e-4 for any χ.
+    let cfg = CtmConfig { conv_tol: 1e-12, projector: ProjectorMethod::SvdCorners, ..Default::default() };
+    let (env, info) = CtmEnv::converge(&a, &cfg).unwrap();
+    assert!(info.converged, "{info:?}");
+    let errv = (env.expect_bulk(&a, &imp).unwrap().abs() - exact).abs();
+    assert!(1e-4 <= errv && errv < 3e-4, "err {errv:.2e}");
+}
+
+/// The default `sv_floor` is below the rounding errors here.
+#[test]
+fn single_precision_drops_the_rounding_errors() {
+    let single = |t: Tensor<f64>| {
+        let data: Vec<f32> = t.iter_logical().map(|v| v as f32).collect();
+        Tensor::from_vec(data, t.shape()).unwrap()
+    };
+    let beta = 0.5;
+    let a = single(ising_tensor(beta, 1.0).unwrap());
+    let imp = single(ising_magnetization_tensor(beta));
+    let cfg = CtmConfig { conv_tol: 1e-5, ..Default::default() };
+    let (env, info) = CtmEnv::converge(&a, &cfg).unwrap();
+    let m = env.expect_bulk(&a, &imp).unwrap().abs() as f64;
+    println!("{m} vs {}, bonds {:?}, {info:?}", yang(beta), bonds(&env));
+    assert!(info.converged, "{info:?}");
+    assert!((m - yang(beta)).abs() < 1e-5, "{m} vs {}", yang(beta));
+}
+
+/// The dimensions of the left, top, right and bottom bonds.
+fn bonds<T: LinalgScalar>(env: &CtmEnv<T>) -> [usize; 4] {
+    // Both ends of a bond have the same dimension.
+    assert_eq!(env.t4.shape()[0], env.c1.shape()[0]);
+    assert_eq!(env.t4.shape()[2], env.c4.shape()[0]);
+    assert_eq!(env.t1.shape()[2], env.c2.shape()[0]);
+    assert_eq!(env.t2.shape()[2], env.c3.shape()[0]);
+    assert_eq!(env.t3.shape()[2], env.c3.shape()[1]);
+    for edge in [&env.t4, &env.t1, &env.t2, &env.t3] {
+        assert_eq!(edge.shape()[0], edge.shape()[2]);
+    }
+    [env.t4.shape()[0], env.t1.shape()[0], env.t2.shape()[0], env.t3.shape()[0]]
+}
+
+#[test]
+fn bonds_reach_chi_unless_the_spectrum_ends_first() {
+    let ising = ising_tensor(0.5, 1.0).unwrap(); // with legs of dimension 2
+    let ipeps = double_layer(&near_product(2)).unwrap(); // and 4
+    for bulk in [&ising, &ipeps] {
+        for chi in [1, 3, 10] {
+            let cfg = CtmConfig { chi, ..Default::default() };
+            let (env, info) = CtmEnv::converge(bulk, &cfg).unwrap();
+            assert_eq!(bonds(&env), [chi; 4], "{info:?}");
+        }
+    }
+    // The Ising model's singular values fall to `sv_floor` after about 25.
+    let cfg = CtmConfig { chi: 40, ..Default::default() };
+    let (env, info) = CtmEnv::converge(&ising, &cfg).unwrap();
+    assert!(info.converged, "{info:?}");
+    assert!(bonds(&env).iter().all(|&b| 16 <= b && b < 40), "{:?}", bonds(&env));
+    // A site that is a product of four vectors needs no bonds.
+    let (env, _) = CtmEnv::converge(&Tensor::<f64>::ones(&[2, 2, 2, 2]), &cfg).unwrap();
+    assert_eq!(bonds(&env), [1; 4]);
+    // From the corners alone, they can't grow.
+    let cfg = CtmConfig { projector: ProjectorMethod::SvdCorners, ..cfg };
+    let (env, _) = CtmEnv::converge(&ising, &cfg).unwrap();
+    assert_eq!(bonds(&env), [2; 4]);
+    let (env, _) = CtmEnv::converge(&ipeps, &cfg).unwrap();
+    assert_eq!(bonds(&env), [4; 4]);
+}
+
+/// Here only the largest singular value of each corner counts, which is always 1. So nothing but the bonds that grow keeps
+/// the run going: it could stop after the second step, or after any if the patience is 0.
+#[test]
+fn a_run_does_not_stop_while_the_bonds_grow() {
+    let a = ising_tensor(0.5, 1.0).unwrap();
+    for projector in [ProjectorMethod::Svd, ProjectorMethod::Eigh] {
+        for plateau_patience in [0, 30] {
+            let cfg = CtmConfig {
+                chi: 16,
+                min_iter: 1,
+                sv_metric_floor: 1.0,
+                projector,
+                plateau_patience,
+                ..Default::default()
+            };
+            let (env, info) = CtmEnv::converge(&a, &cfg).unwrap();
+            assert_eq!(bonds(&env), [16; 4], "{projector:?}: {info:?}");
+        }
+    }
+}
+
+/// As in `trg`, unitary matrices on the bonds change no observable, but the site becomes complex, which tests where the
+/// projectors are conjugated. A truncation can cut through equal eigenvalues in different ways, so the two agree only as
+/// well as either is exact.
+#[test]
+fn complex_bond_bases_keep_the_magnetization() {
+    let beta = 0.5;
+    let (a, imp) = (ising_tensor(beta, 1.0).unwrap(), ising_magnetization_tensor(beta));
+    for projector in [ProjectorMethod::Svd, ProjectorMethod::SvdCorners, ProjectorMethod::Eigh] {
+        for chi in [2, 8] {
+            // Some bases start between the two ordered states. Then the run gets no closer to either for a while, or loses
+            // the other one by only 2% in each step.
+            let cfg = CtmConfig {
+                chi,
+                max_iter: 1500,
+                conv_tol: 1e-12,
+                plateau_patience: 300,
+                projector,
+                ..Default::default()
+            };
+            let (env, _) = CtmEnv::converge(&a, &cfg).unwrap();
+            let expected = env.expect_bulk(&a, &imp).unwrap().abs();
+            for seed in 0..3 {
+                let (b, x) = (in_other_bases(&a, seed), in_other_bases(&imp, seed));
+                let (env, info) = CtmEnv::converge(&b, &cfg).unwrap();
+                assert!(info.converged || info.sv_diff < 1e-10, "{projector:?}, χ = {chi}, seed {seed}: {info:?}");
+                let found = env.expect_bulk(&b, &x).unwrap().norm();
+                println!("{projector:?} χ = {chi}, seed {seed}: {expected:.10} {found:.10}");
+                assert!((found - expected).abs() < 1e-6, "{projector:?} {chi} {seed}: {found} and {expected}");
+            }
+        }
+    }
+}
+
+/// S·S as an operator with the legs (o1, o2, i1, i2).
+fn heisenberg_gate() -> Tensor<f64> {
+    let mut gate = Tensor::<f64>::zeros(&[2, 2, 2, 2]);
+    let (z, p, m) = (sz(), sp(), sm());
+    for s1 in 0..2 {
+        for s2 in 0..2 {
+            for t1 in 0..2 {
+                for t2 in 0..2 {
+                    let v = z.get(&[s1, t1]).unwrap() * z.get(&[s2, t2]).unwrap()
+                        + 0.5 * p.get(&[s1, t1]).unwrap() * m.get(&[s2, t2]).unwrap()
+                        + 0.5 * m.get(&[s1, t1]).unwrap() * p.get(&[s2, t2]).unwrap();
+                    gate.set(&[s1, s2, t1, t2], v).unwrap();
+                }
+            }
+        }
+    }
+    gate
+}
+
+#[test]
+fn product_ipeps_observables_are_exact() {
+    // All spins up, with bonds of dimension 1.
+    let mut a = Tensor::<f64>::zeros(&[1, 1, 1, 1, 2]);
+    a.set(&[0, 0, 0, 0, 0], 1.0).unwrap();
+    let dl = double_layer(&a).unwrap();
+    let cfg = CtmConfig { chi: 2, ..Default::default() };
+    let (env, _) = CtmEnv::converge(&dl, &cfg).unwrap();
+    let r1 = rdm1(&a, &env).unwrap();
+    let sz = r1.get(&[0, 0]).unwrap() * 0.5 + r1.get(&[1, 1]).unwrap() * (-0.5);
+    assert!((sz - 0.5).abs() < 1e-12, "⟨sz⟩ = {sz}");
+    // Only Sz·Sz counts, with 1/4 for each of two bonds.
+    let e = energy_ctm(&a, &env, &heisenberg_gate()).unwrap();
+    assert!((e - 0.5).abs() < 1e-12, "e = {e}");
+}
+
+/// All spins along +y, and the operator Sy on one of two sites, whose transpose would give -1.
+#[test]
+fn energy_of_a_complex_operator_is_not_transposed() {
+    let mut a = Tensor::<Complex64>::zeros(&[1, 1, 1, 1, 2]);
+    a.set(&[0, 0, 0, 0, 0], Complex64::new(0.5f64.sqrt(), 0.0)).unwrap();
+    a.set(&[0, 0, 0, 0, 1], Complex64::new(0.0, 0.5f64.sqrt())).unwrap();
+    let cfg = CtmConfig { chi: 2, ..Default::default() };
+    let (env, _) = CtmEnv::converge(&double_layer(&a).unwrap(), &cfg).unwrap();
+    let mut gate = Tensor::<Complex64>::zeros(&[2, 2, 2, 2]);
+    for t in 0..2 {
+        gate.set(&[0, t, 1, t], Complex64::new(0.0, -0.5)).unwrap();
+        gate.set(&[1, t, 0, t], Complex64::new(0.0, 0.5)).unwrap();
+    }
+    let e = energy_ctm(&a, &env, &gate).unwrap();
+    assert!((e - 1.0).abs() < 1e-12, "e = {e}");
+}
+
+/// An iPEPS tensor with all spins up and some noise. CTMRG converges badly for a random one.
+fn near_product(seed: u64) -> Tensor<f64> {
+    let mut base = Tensor::<f64>::zeros(&[2, 2, 2, 2, 2]);
+    base.set(&[0, 0, 0, 0, 0], 1.0).unwrap();
+    &base + &Tensor::<f64>::rand_normal(&[2, 2, 2, 2, 2], seed).scale(0.15)
+}
+
+/// The state of a site is the same next to the one on its right and to the one below it.
+#[test]
+fn random_ipeps_rdm_consistency() {
+    let raw = near_product(5);
+    let a = raw.scale(1.0 / raw.norm());
+    let dl = double_layer(&a).unwrap();
+    let cfg = CtmConfig { chi: 12, max_iter: 600, conv_tol: 1e-10, ..Default::default() };
+    let (env, info) = CtmEnv::converge(&dl, &cfg).unwrap();
+    assert!(info.converged || info.sv_diff < 1e-8, "CTM did not settle: {info:?}");
+    let rh = rdm2x1(&a, &env).unwrap();
+    let rv = rdm1x2(&a, &env).unwrap();
+    for s in 0..2 {
+        for sp in 0..2 {
+            let mut mh = 0.0;
+            let mut mv = 0.0;
+            for t in 0..2 {
+                mh += rh.get(&[s, t, sp, t]).unwrap();
+                mv += rv.get(&[s, t, sp, t]).unwrap();
+            }
+            assert!((mh - mv).abs() < 1e-6, "marginals differ at ({s},{sp}): {mh} vs {mv}");
+        }
+    }
+    let mut tr = 0.0;
+    for s1 in 0..2 {
+        for s2 in 0..2 {
+            tr += rh.get(&[s1, s2, s1, s2]).unwrap();
+        }
+    }
+    assert!((tr - 1.0).abs() < 1e-12);
+}
+
+/// A lattice that is turned by 90 degrees has the same energy, which needs the same wiring at all four corners. The sites
+/// have no symmetry that could hide a transposed corner.
+#[test]
+fn rotated_asymmetric_site_has_the_same_energy() {
+    rotated_energies_agree(ProjectorMethod::Svd, 0..5);
+    rotated_energies_agree(ProjectorMethod::SvdCorners, 0..5);
+}
+
+fn rotated_energies_agree(projector: ProjectorMethod, seeds: std::ops::Range<u64>) {
+    // A turned lattice has the steps in another order. If χ is small, that changes the energy by about the truncation error.
+    let cfg = CtmConfig { chi: 10, max_iter: 600, projector, ..Default::default() };
+    for seed in seeds {
+        // With less noise, a wrong corner hardly changes the energy.
+        let a = near_product(seed);
+        let mut energies = Vec::new();
+        for axes in [[0, 1, 2, 3, 4], [2, 3, 1, 0, 4], [1, 0, 3, 2, 4], [3, 2, 0, 1, 4]] {
+            let turned = a.permute(&axes).unwrap().contiguous();
+            let (env, info) = CtmEnv::converge(&double_layer(&turned).unwrap(), &cfg).unwrap();
+            assert!(info.converged || info.sv_diff < 1e-8, "{projector:?}, seed {seed}, {axes:?}: {info:?}");
+            energies.push(energy_ctm(&turned, &env, &heisenberg_gate()).unwrap());
+        }
+        for e in &energies {
+            assert!((e - energies[0]).abs() < 1e-10, "{projector:?}, seed {seed}: {energies:?}");
+        }
+    }
+}
+
+/// Legs of different dimensions keep their places, also where a single dimension happens to give the same total size.
+#[test]
+fn double_layer_fuses_each_leg_with_its_own_dimension() {
+    let a = Tensor::<f64>::rand_normal(&[2, 1, 4, 2, 2], 1);
+    let layers = double_layer(&a).unwrap();
+    assert_eq!(layers.shape(), &[4, 1, 16, 4]);
+    // The tensor at (1, 0, 3, 0), and its conjugate at (0, 0, 2, 1).
+    let mut wanted = 0.0;
+    for s in 0..2 {
+        wanted += a.get(&[1, 0, 3, 0, s]).unwrap() * a.get(&[0, 0, 2, 1, s]).unwrap();
+    }
+    let found = layers.get(&[2, 0, 3 * 4 + 2, 1]).unwrap();
+    assert!((found - wanted).abs() < 1e-14, "{found} vs {wanted}");
+    assert!(double_layer(&Tensor::<f64>::ones(&[2, 2, 2, 2])).is_err());
+
+    // Such a site can't fill the lattice.
+    let cfg = CtmConfig::default();
+    assert!(CtmEnv::converge(&layers, &cfg).is_err());
+    assert!(CtmEnv::converge(&Tensor::<f64>::ones(&[2, 2, 4, 1]), &cfg).is_err());
+    let a = Tensor::<f64>::ones(&[2, 2, 3, 3]);
+    assert!(CtmEnv::init(&a).is_ok() && CtmEnv::converge(&a, &cfg).is_err());
+    assert!(CtmEnv::init(&Tensor::<f64>::ones(&[2, 2, 2])).is_err());
+}

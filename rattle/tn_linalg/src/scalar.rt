@@ -1,0 +1,365 @@
+//! The types of number that the decompositions take, and the way into `kernels` for each real type.
+//!
+//! Each function here checks the lengths that its kernel relies on.
+
+use crate::kernels;
+use num_complex::{Complex32, Complex64};
+use tn_core::GemmScalar;
+use tn_core::gemm::{PackedDouble, PackedSingle, dgemm_add, sgemm_add};
+use tn_core::scalar::{RealScalar, Scalar};
+
+/// `f32` or `f64`. Row or column `i` of a matrix starts at `i` times its stride.
+pub trait LinalgReal: RealScalar {
+    /// Room for the packed blocks of `gemm_add`.
+    type Packed: Send;
+
+    /// The distance from 1 to the next number.
+    fn epsilon() -> f64;
+    /// Below this, a number counts as zero beside the largest one, whose size is about 1. Squares of larger ones are
+    /// still exact to the last digit.
+    fn tiny() -> Self;
+    fn is_finite(self) -> bool;
+    fn new_packed() -> Self::Packed;
+
+    /// Adds to `c` the product of `a` (`m` by `k`) and `b` (`k` by `n`), all row by row.
+    fn gemm_add(
+        m: usize,
+        k: usize,
+        n: usize,
+        a: &[Self],
+        a_stride: usize,
+        b: &[Self],
+        b_stride: usize,
+        c: &mut [Self],
+        c_stride: usize,
+        packed: &mut Self::Packed,
+    );
+    /// Adds to `out[j]` the product of column `j` of `a` with `x`.
+    fn columns_dot(a: &[Self], stride: usize, x: &[Self], out: &mut [Self]);
+    /// Adds to `y` each column of `a` times its number in `c`.
+    fn columns_axpy(a: &[Self], stride: usize, c: &[Self], y: &mut [Self]);
+    /// `out[j]` becomes the product of column `j` of `a`, conjugated, with `x`.
+    fn columns_dot_complex(a: [&[Self]; 2], stride: usize, x: [&[Self]; 2], out: [&mut [Self]; 2]);
+    /// Adds to `y` each column of `a` times its number in `c`.
+    fn columns_axpy_complex(a: [&[Self]; 2], stride: usize, c: [&[Self]; 2], y: [&mut [Self]; 2]);
+    /// Replaces `x` by `c x + s y`, and `y` by `c y - conj(s) x`.
+    fn rotate_complex(x: [&mut [Self]; 2], y: [&mut [Self]; 2], c: Self, s: [Self; 2]);
+    /// The same for the first two rows of a matrix, in its first `count` columns.
+    fn rotate_two_rows(a: [&mut [Self]; 2], stride: usize, count: usize, c: Self, s: [Self; 2]);
+    /// See the kernel, also for the next one.
+    fn reflect_and_multiply(
+        a: &[Self],
+        stride: usize,
+        u: &[Self],
+        tau: Self,
+        row: &mut [Self],
+        y: &mut [Self],
+        z: &mut [Self],
+    );
+    fn reflect_and_multiply_complex(
+        a: [&[Self]; 2],
+        stride: usize,
+        u: [&[Self]; 2],
+        tau: [Self; 2],
+        row: [&mut [Self]; 2],
+        y: [&mut [Self]; 2],
+        z: [&mut [Self]; 2],
+    );
+    /// Adds to `y` the product of a symmetric matrix with `x`. It takes the first `count` columns of the lower triangle, and
+    /// their mirror images.
+    fn lower_multiply(a: &[Self], stride: usize, count: usize, x: &[Self], y: &mut [Self]);
+    /// The same for a Hermitian matrix.
+    fn lower_multiply_complex(
+        a: [&[Self]; 2],
+        stride: usize,
+        count: usize,
+        x: [&[Self]; 2],
+        y: [&mut [Self]; 2],
+    );
+    /// Subtracts `tau (v · a_j) v` from each of the first `count` columns `a_j` of `a`.
+    fn reflect_columns(v: &[Self], tau: Self, a: &mut [Self], stride: usize, count: usize);
+    /// The same for complex numbers, where `v · a_j` conjugates `v`.
+    fn reflect_columns_complex(v: [&[Self]; 2], tau: [Self; 2], a: [&mut [Self]; 2], stride: usize, count: usize);
+    /// Replaces `x` by `c x + s y`, and `y` by `c y - s x`.
+    fn rotate(x: &mut [Self], y: &mut [Self], c: Self, s: Self);
+    /// Copies a matrix of `rows` by `columns` to its transpose.
+    fn transpose(rows: usize, columns: usize, from: &[Self], from_stride: usize, to: &mut [Self], to_stride: usize);
+    /// `to[places[j]]` becomes `from[j] * factor`.
+    fn scatter_scaled(from: &[f64], factor: f64, places: &Places, to: &mut [Self]);
+}
+
+/// The numbers `0..n` in some order. That they are all there keeps `scatter_scaled` from leaving a gap.
+pub struct Places {
+    places: Vec<usize>,
+}
+
+impl Places {
+    /// The inverse of `order`, which has each number below its length once.
+    pub fn inverse_of(order: &[usize]) -> Places {
+        let mut places = vec![usize::MAX; order.len()];
+        for (place, &i) in order.iter().enumerate() {
+            assert!(places[i] == usize::MAX, "{i} is there twice");
+            places[i] = place;
+        }
+        Places { places }
+    }
+}
+
+/// Whether `count` columns of `rows` numbers fit.
+fn check_columns(length: usize, stride: usize, rows: usize, count: usize) {
+    if count > 0 {
+        assert!(rows <= stride && (count - 1) * stride + rows <= length, "a matrix doesn't fit in its slice");
+    }
+}
+
+macro_rules! impl_real {
+    ($T:ident, $kernels:ident, $Packed:ident, $gemm_add:ident, $tiny:literal) => {
+        impl LinalgReal for $T {
+            type Packed = $Packed;
+
+            fn epsilon() -> f64 {
+                $T::EPSILON as f64
+            }
+
+            fn tiny() -> $T {
+                $tiny
+            }
+
+            fn is_finite(self) -> bool {
+                $T::is_finite(self)
+            }
+
+            fn new_packed() -> $Packed {
+                $Packed::new()
+            }
+
+            fn gemm_add(
+                m: usize,
+                k: usize,
+                n: usize,
+                a: &[$T],
+                a_stride: usize,
+                b: &[$T],
+                b_stride: usize,
+                c: &mut [$T],
+                c_stride: usize,
+                packed: &mut $Packed,
+            ) {
+                $gemm_add(m, k, n, a, a_stride, b, b_stride, c, c_stride, packed);
+            }
+
+            fn columns_dot(a: &[$T], stride: usize, x: &[$T], out: &mut [$T]) {
+                check_columns(a.len(), stride, x.len(), out.len());
+                kernels::$kernels::columns_dot(a, stride, x, out);
+            }
+
+            fn columns_axpy(a: &[$T], stride: usize, c: &[$T], y: &mut [$T]) {
+                check_columns(a.len(), stride, y.len(), c.len());
+                kernels::$kernels::columns_axpy(a, stride, c, y);
+            }
+
+            fn columns_dot_complex(a: [&[$T]; 2], stride: usize, x: [&[$T]; 2], out: [&mut [$T]; 2]) {
+                check_columns(a[0].len(), stride, x[0].len(), out[0].len());
+                check_columns(a[1].len(), stride, x[0].len(), out[0].len());
+                assert!(x[1].len() == x[0].len() && out[1].len() == out[0].len());
+                kernels::$kernels::columns_dot_complex(a, stride, x, out);
+            }
+
+            fn columns_axpy_complex(a: [&[$T]; 2], stride: usize, c: [&[$T]; 2], y: [&mut [$T]; 2]) {
+                check_columns(a[0].len(), stride, y[0].len(), c[0].len());
+                check_columns(a[1].len(), stride, y[0].len(), c[0].len());
+                assert!(c[1].len() == c[0].len() && y[1].len() == y[0].len());
+                kernels::$kernels::columns_axpy_complex(a, stride, c, y);
+            }
+
+            fn rotate_complex(x: [&mut [$T]; 2], y: [&mut [$T]; 2], c: $T, s: [$T; 2]) {
+                let n = x[0].len();
+                assert!(x[1].len() == n && y[0].len() == n && y[1].len() == n);
+                kernels::$kernels::rotate_complex(x, y, c, s);
+            }
+
+            fn rotate_two_rows(a: [&mut [$T]; 2], stride: usize, count: usize, c: $T, s: [$T; 2]) {
+                check_columns(a[0].len(), stride, 2, count);
+                check_columns(a[1].len(), stride, 2, count);
+                kernels::$kernels::rotate_two_rows(a, stride, count, c, s);
+            }
+
+            fn reflect_and_multiply(
+                a: &[$T],
+                stride: usize,
+                u: &[$T],
+                tau: $T,
+                row: &mut [$T],
+                y: &mut [$T],
+                z: &mut [$T],
+            ) {
+                check_columns(a.len(), stride, u.len(), row.len());
+                assert!(z.len() == u.len() && y.len() == row.len());
+                kernels::$kernels::reflect_and_multiply(a, stride, u, tau, row, y, z);
+            }
+
+            fn reflect_and_multiply_complex(
+                a: [&[$T]; 2],
+                stride: usize,
+                u: [&[$T]; 2],
+                tau: [$T; 2],
+                row: [&mut [$T]; 2],
+                y: [&mut [$T]; 2],
+                z: [&mut [$T]; 2],
+            ) {
+                let (rows, count) = (u[0].len(), row[0].len());
+                check_columns(a[0].len(), stride, rows, count);
+                check_columns(a[1].len(), stride, rows, count);
+                assert!(u[1].len() == rows && z[0].len() == rows && z[1].len() == rows);
+                assert!(row[1].len() == count && y[0].len() == count && y[1].len() == count);
+                kernels::$kernels::reflect_and_multiply_complex(a, stride, u, tau, row, y, z);
+            }
+
+            fn lower_multiply(a: &[$T], stride: usize, count: usize, x: &[$T], y: &mut [$T]) {
+                check_columns(a.len(), stride, x.len(), count);
+                assert!(y.len() == x.len() && count <= x.len());
+                kernels::$kernels::lower_multiply(a, stride, count, x, y);
+            }
+
+            fn lower_multiply_complex(
+                a: [&[$T]; 2],
+                stride: usize,
+                count: usize,
+                x: [&[$T]; 2],
+                y: [&mut [$T]; 2],
+            ) {
+                let n = x[0].len();
+                check_columns(a[0].len(), stride, n, count);
+                check_columns(a[1].len(), stride, n, count);
+                assert!(x[1].len() == n && y[0].len() == n && y[1].len() == n && count <= n);
+                kernels::$kernels::lower_multiply_complex(a, stride, count, x, y);
+            }
+
+            fn reflect_columns(v: &[$T], tau: $T, a: &mut [$T], stride: usize, count: usize) {
+                check_columns(a.len(), stride, v.len(), count);
+                kernels::$kernels::reflect_columns(v, tau, a, stride, count);
+            }
+
+            fn reflect_columns_complex(
+                v: [&[$T]; 2],
+                tau: [$T; 2],
+                a: [&mut [$T]; 2],
+                stride: usize,
+                count: usize,
+            ) {
+                assert!(v[1].len() == v[0].len());
+                check_columns(a[0].len(), stride, v[0].len(), count);
+                check_columns(a[1].len(), stride, v[0].len(), count);
+                kernels::$kernels::reflect_columns_complex(v, tau, a, stride, count);
+            }
+
+            fn rotate(x: &mut [$T], y: &mut [$T], c: $T, s: $T) {
+                assert!(x.len() == y.len());
+                kernels::$kernels::rotate(x, y, c, s);
+            }
+
+            fn transpose(
+                rows: usize,
+                columns: usize,
+                from: &[$T],
+                from_stride: usize,
+                to: &mut [$T],
+                to_stride: usize,
+            ) {
+                if rows == 0 || columns == 0 {
+                    return;
+                }
+                check_columns(from.len(), from_stride, columns, rows);
+                check_columns(to.len(), to_stride, rows, columns);
+                kernels::$kernels::transpose(rows, columns, from, from_stride, to, to_stride);
+            }
+
+            fn scatter_scaled(from: &[f64], factor: f64, places: &Places, to: &mut [$T]) {
+                let n = places.places.len();
+                assert!(from.len() == n && to.len() == n);
+                kernels::$kernels::scatter_scaled(from, factor, &places.places, to);
+            }
+        }
+    };
+}
+
+impl_real!(f32, single, PackedSingle, sgemm_add, 1e-16);
+impl_real!(f64, double, PackedDouble, dgemm_add, 1e-140);
+
+/// `f32`, `f64`, `Complex32` or `Complex64`.
+pub trait LinalgScalar: GemmScalar {
+    /// The same type as `Real`, which can't have this bound, since a type would then get `Scalar` from two places.
+    type Part: LinalgReal;
+
+    fn into_parts(self) -> (Self::Part, Self::Part);
+    fn from_parts(re: Self::Part, im: Self::Part) -> Self;
+    /// The same number.
+    fn part_of(x: <Self as Scalar>::Real) -> Self::Part;
+    /// The same numbers.
+    fn into_reals(parts: Vec<Self::Part>) -> Vec<<Self as Scalar>::Real>;
+}
+
+macro_rules! impl_scalar {
+    ($($T:ident, $Part:ident, |$x:ident| $parts:expr, |$re:ident, $im:ident| $whole:expr;)*) => {$(
+        impl LinalgScalar for $T {
+            type Part = $Part;
+
+            #[inline]
+            fn into_parts(self) -> ($Part, $Part) {
+                let $x = self;
+                $parts
+            }
+
+            #[inline]
+            fn from_parts($re: $Part, $im: $Part) -> $T {
+                $whole
+            }
+
+            #[inline]
+            fn part_of(x: $Part) -> $Part {
+                x
+            }
+
+            fn into_reals(parts: Vec<$Part>) -> Vec<$Part> {
+                parts
+            }
+        }
+    )*};
+}
+
+impl_scalar! {
+    f32, f32, |x| (x, 0.0), |re, _im| re;
+    f64, f64, |x| (x, 0.0), |re, _im| re;
+    Complex32, f32, |z| (z.re, z.im), |re, im| Complex32::new(re, im);
+    Complex64, f64, |z| (z.re, z.im), |re, im| Complex64::new(re, im);
+}
+
+/// `Complex32` or `Complex64`.
+pub trait ComplexScalar: LinalgScalar {}
+impl ComplexScalar for Complex32 {}
+impl ComplexScalar for Complex64 {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn places_invert_an_order() {
+        let places = Places::inverse_of(&[2, 0, 1]);
+        let mut to = [0.0f32; 3];
+        f32::scatter_scaled(&[1.0, 2.0, 3.0], 2.0, &places, &mut to);
+        assert_eq!(to, [6.0, 2.0, 4.0]);
+    }
+
+    #[test]
+    #[should_panic(expected = "1 is there twice")]
+    fn places_refuse_a_repeated_number() {
+        Places::inverse_of(&[1, 1, 0]);
+    }
+
+    #[test]
+    #[should_panic(expected = "a matrix doesn't fit in its slice")]
+    fn kernels_refuse_a_short_matrix() {
+        f64::columns_dot(&[1.0; 5], 3, &[1.0; 3], &mut [0.0; 2]);
+    }
+}

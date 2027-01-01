@@ -1,0 +1,196 @@
+//! The tests of `crates/tn-linalg/tests/scales.rs`, with their tolerances: the decompositions are as accurate for very
+//! small and very large numbers as they are near 1. The one that compares bits with faer isn't here.
+
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+#[cfg(test)]
+mod tests {
+    use num_complex::{Complex32, Complex64};
+    use tn_core::random::RandomScalar;
+    use tn_core::scalar::{RealScalar, Scalar};
+    use tn_core::{Tensor, matmul};
+    use tn_linalg::scalar::{ComplexScalar, LinalgReal};
+    use tn_linalg::{LinalgScalar, eig, eigh, qr, svd};
+
+    /// Powers of two from about 1e-300 to 1e300, and from 1e-38 to 1e38.
+    const DOUBLE: [i32; 11] = [-996, -700, -530, -53, -27, 0, 27, 53, 530, 700, 996];
+    const SINGLE: [i32; 11] = [-126, -100, -75, -27, -13, 0, 13, 27, 64, 100, 122];
+
+    fn unit<T: LinalgScalar>() -> f64 {
+        <T::Part as LinalgReal>::epsilon()
+    }
+
+    fn exponents<T: LinalgScalar>() -> [i32; 11] {
+        if unit::<T>() == f64::EPSILON { DOUBLE } else { SINGLE }
+    }
+
+    /// Times `2^power`, computed in double precision.
+    fn times<T: LinalgScalar>(x: T, power: i32) -> T {
+        let z = wide(x, power);
+        T::from_parts(<T::Part as RealScalar>::from_f64(z.re), <T::Part as RealScalar>::from_f64(z.im))
+    }
+
+    /// The same, but without going back.
+    fn wide<T: LinalgScalar>(x: T, power: i32) -> Complex64 {
+        let (re, im) = x.into_parts();
+        let factor = 2f64.powi(power);
+        Complex64::new(re.to_f64() * factor, im.to_f64() * factor)
+    }
+
+    fn wide_all<T: LinalgScalar>(t: &Tensor<T>, power: i32) -> Tensor<Complex64> {
+        let data = t.iter_logical().map(|x| wide(x, -power)).collect();
+        Tensor::from_vec(data, t.shape()).unwrap()
+    }
+
+    fn wide_reals<T: LinalgScalar>(t: &Tensor<<T as Scalar>::Real>, power: i32) -> Vec<Complex64> {
+        t.iter_logical().map(|x| wide(T::from_real(x), -power)).collect()
+    }
+
+    fn scale_columns(t: &Tensor<Complex64>, by: &[Complex64]) -> Tensor<Complex64> {
+        let data = t.iter_logical().enumerate().map(|(i, x)| x * by[i % by.len()]).collect();
+        Tensor::from_vec(data, t.shape()).unwrap()
+    }
+
+    /// The errors of these methods add up about like a random walk.
+    fn assert_close<T: LinalgScalar>(got: &Tensor<Complex64>, want: &Tensor<Complex64>, what: &str, power: i32) {
+        let error = (got - want).norm() / want.norm() / unit::<T>();
+        let n = want.shape()[0];
+        let limit = 32.0 * (n as f64).sqrt();
+        assert!(error <= limit, "{what} of {n} by {n} {} near 2^{power}: {error:.3e} units, over {limit:.0}", T::NAME);
+    }
+
+    fn hermitian<T: LinalgScalar + RandomScalar>(n: usize, seed: u64) -> Tensor<T> {
+        let g = Tensor::<T>::rand_normal(&[n, n], seed);
+        (&g + &g.conj().t().contiguous()).map(|x| times(x, -1))
+    }
+
+    fn check_eigh<T: LinalgScalar + RandomScalar>() {
+        for n in [16, 129] {
+            let near_one = hermitian::<T>(n, 7);
+            for power in exponents::<T>() {
+                let a = near_one.map(|x| times(x, power));
+                let e = eigh(&a).unwrap();
+                let v = wide_all(&e.vectors, 0);
+                let vd = scale_columns(&v, &wide_reals::<T>(&e.values, power));
+                let back = matmul(&vd, &v.conj().t()).unwrap();
+                assert_close::<T>(&back, &wide_all(&a, power), "eigh", power);
+            }
+        }
+    }
+
+    #[test]
+    fn eigh_is_accurate_at_every_scale() {
+        check_eigh::<f32>();
+        check_eigh::<f64>();
+        check_eigh::<Complex32>();
+        check_eigh::<Complex64>();
+    }
+
+    fn check_svd_and_qr<T: LinalgScalar + RandomScalar>() {
+        for n in [16, 40] {
+            let near_one = Tensor::<T>::rand_normal(&[n, n], 8);
+            for power in exponents::<T>() {
+                let a = near_one.map(|x| times(x, power));
+                let want = wide_all(&a, power);
+                let s = svd(&a).unwrap();
+                let us = scale_columns(&wide_all(&s.u, 0), &wide_reals::<T>(&s.s, power));
+                let back = matmul(&us, &wide_all(&s.vh, 0)).unwrap();
+                assert_close::<T>(&back, &want, "svd", power);
+                let f = qr(&a).unwrap();
+                let back = matmul(&wide_all(&f.q, 0), &wide_all(&f.r, power)).unwrap();
+                assert_close::<T>(&back, &want, "qr", power);
+            }
+        }
+    }
+
+    #[test]
+    fn svd_and_qr_are_accurate_at_every_scale() {
+        check_svd_and_qr::<f32>();
+        check_svd_and_qr::<f64>();
+        check_svd_and_qr::<Complex32>();
+        check_svd_and_qr::<Complex64>();
+    }
+
+    fn check_eig<T: ComplexScalar + RandomScalar>() {
+        for n in [16, 40] {
+            let near_one = Tensor::<T>::rand_normal(&[n, n], 9);
+            for power in exponents::<T>() {
+                let a = near_one.map(|x| times(x, power));
+                let e = eig(&a).unwrap();
+                let v = wide_all(&e.vectors, 0);
+                let values: Vec<Complex64> = wide_all(&e.values, power).iter_logical().collect();
+                let av = matmul(&wide_all(&a, power), &v).unwrap();
+                assert_close::<T>(&scale_columns(&v, &values), &av, "eig", power);
+            }
+        }
+    }
+
+    #[test]
+    fn eig_is_accurate_at_every_scale() {
+        check_eig::<Complex32>();
+        check_eig::<Complex64>();
+    }
+
+    #[test]
+    fn eigh_of_zero_and_of_subnormal_numbers() {
+        for n in [3, 129] {
+            let e = eigh(&Tensor::<f64>::zeros(&[n, n])).unwrap();
+            assert!(e.values.iter_logical().all(|w| w == 0.0));
+            // The matrix of ones has the values 0 and n.
+            let tiny = f64::from_bits(1 << 40);
+            let e = eigh(&Tensor::full(&[n, n], tiny)).unwrap();
+            let largest = e.values.get(&[n - 1]).unwrap() / tiny;
+            assert!((largest - n as f64).abs() < 1e-9 * n as f64, "{largest}");
+            assert!(e.values.get(&[0]).unwrap().abs() < 1e-9 * tiny);
+        }
+    }
+
+    #[test]
+    fn eigh_refuses_nan_and_infinity_in_the_triangle_that_it_reads() {
+        for n in [1, 2, 3, 40, 129] {
+            for bad in [f64::NAN, f64::INFINITY] {
+                for at in [[0, 0], [n - 1, 0]] {
+                    let mut a = hermitian::<f64>(n, 5);
+                    a.set(&at, bad).unwrap();
+                    assert!(eigh(&a).is_err(), "{bad} at {at:?} of {n}");
+                }
+                if n > 1 {
+                    let a = hermitian::<f64>(n, 5);
+                    let mut b = a.clone();
+                    b.set(&[0, n - 1], bad).unwrap();
+                    let (ea, eb) = (eigh(&a).unwrap(), eigh(&b).unwrap());
+                    assert!(ea.values.iter_logical().eq(eb.values.iter_logical()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn svd_and_eig_refuse_nan_and_infinity_and_qr_passes_them_on() {
+        for n in [1, 2, 3, 16, 40] {
+            for bad in [f64::NAN, f64::INFINITY] {
+                let mut a = Tensor::<f64>::rand_normal(&[n, n], 5);
+                a.set(&[n - 1, 0], bad).unwrap();
+                assert!(svd(&a).is_err(), "svd, {bad} in {n}");
+                let r = qr(&a).unwrap().r;
+                assert!(!r.iter_logical().all(|x| x.is_finite()), "qr, {bad} in {n}");
+                let mut z = Tensor::<Complex64>::rand_normal(&[n, n], 5);
+                z.set(&[n - 1, 0], Complex64::new(0.0, bad)).unwrap();
+                assert!(eig(&z).is_err(), "eig, {bad} in {n}");
+            }
+        }
+    }
+
+    #[test]
+    fn results_too_large_for_the_type_are_errors() {
+        // The only value that isn't 0 is 3e308.
+        let a = Tensor::<f64>::full(&[3, 3], 1e308);
+        assert!(eigh(&a).is_err());
+        assert!(svd(&a).is_err());
+        let z = Tensor::<Complex64>::full(&[3, 3], Complex64::new(1e308, 0.0));
+        assert!(eig(&z).is_err());
+        // R has the columns' norm, 2e308.
+        assert!(qr(&Tensor::<f64>::full(&[4, 4], 1e308)).is_err());
+    }
+}

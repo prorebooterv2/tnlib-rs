@@ -1,0 +1,235 @@
+//! The closed set of scalars: `f32`, `f64`, `Complex32` and `Complex64`.
+
+use num_complex::{Complex32, Complex64};
+use std::fmt::{Debug, Display};
+use std::iter::{Product, Sum};
+use std::ops::{Add, AddAssign, Div, Mul, MulAssign, Neg, Sub, SubAssign};
+
+/// The types that a tensor's elements may have. Other crates must not add impls.
+pub trait Scalar:
+    Copy
+    + Send
+    + Sync
+    + 'static
+    + Debug
+    + Display
+    + PartialEq
+    + Add<Output = Self>
+    + Sub<Output = Self>
+    + Mul<Output = Self>
+    + Div<Output = Self>
+    + Neg<Output = Self>
+    + AddAssign
+    + SubAssign
+    + MulAssign
+    + Sum<Self>
+    + Product<Self>
+{
+    type Real: Scalar<Real = Self::Real> + PartialOrd;
+    const IS_COMPLEX: bool;
+    const NAME: &'static str;
+    fn zero() -> Self;
+    fn one() -> Self;
+    fn conj(self) -> Self;
+    fn abs(self) -> Self::Real;
+    /// `|z|^2` without the square root.
+    fn abs_sq(self) -> Self::Real;
+    fn from_real(r: Self::Real) -> Self;
+    fn real(self) -> Self::Real;
+    /// Zero for real types.
+    fn imag(self) -> Self::Real;
+    /// `Real` as an `f64`, for code that has no bound `Real: RealScalar`. That would be a second way to `Scalar`.
+    fn widen(r: Self::Real) -> f64;
+    fn sqrt(self) -> Self;
+    fn exp(self) -> Self;
+}
+
+/// The two real scalars, with conversions to and from `f64`.
+pub trait RealScalar: Scalar<Real = Self> + PartialOrd {
+    fn to_f64(self) -> f64;
+    fn from_f64(v: f64) -> Self;
+}
+
+impl RealScalar for f32 {
+    fn to_f64(self) -> f64 {
+        self as f64
+    }
+    fn from_f64(v: f64) -> Self {
+        v as f32
+    }
+}
+
+impl RealScalar for f64 {
+    fn to_f64(self) -> f64 {
+        self
+    }
+    fn from_f64(v: f64) -> Self {
+        v
+    }
+}
+
+macro_rules! impl_real_scalar {
+    ($t:ident, $name:literal) => {
+        impl Scalar for $t {
+            type Real = $t;
+            const IS_COMPLEX: bool = false;
+            const NAME: &'static str = $name;
+            fn zero() -> Self {
+                0.0
+            }
+            fn one() -> Self {
+                1.0
+            }
+            fn conj(self) -> Self {
+                self
+            }
+            fn abs(self) -> $t {
+                $t::abs(self)
+            }
+            fn abs_sq(self) -> $t {
+                self * self
+            }
+            fn from_real(r: $t) -> Self {
+                r
+            }
+            fn real(self) -> $t {
+                self
+            }
+            fn imag(self) -> $t {
+                0.0
+            }
+            fn widen(r: $t) -> f64 {
+                r as f64
+            }
+            fn sqrt(self) -> Self {
+                $t::sqrt(self)
+            }
+            fn exp(self) -> Self {
+                $t::exp(self)
+            }
+        }
+    };
+}
+impl_real_scalar!(f32, "f32");
+impl_real_scalar!(f64, "f64");
+
+macro_rules! impl_complex_scalar {
+    ($t:ident, $real:ty, $name:literal) => {
+        impl Scalar for $t {
+            type Real = $real;
+            const IS_COMPLEX: bool = true;
+            const NAME: &'static str = $name;
+            fn zero() -> Self {
+                $t::new(0.0, 0.0)
+            }
+            fn one() -> Self {
+                $t::new(1.0, 0.0)
+            }
+            fn conj(self) -> Self {
+                $t::conj(&self)
+            }
+            fn abs(self) -> $real {
+                self.norm()
+            }
+            fn abs_sq(self) -> $real {
+                self.norm_sqr()
+            }
+            fn from_real(r: $real) -> Self {
+                $t::new(r, 0.0)
+            }
+            fn real(self) -> $real {
+                self.re
+            }
+            fn imag(self) -> $real {
+                self.im
+            }
+            fn widen(r: $real) -> f64 {
+                r as f64
+            }
+            fn sqrt(self) -> Self {
+                $t::sqrt(self)
+            }
+            fn exp(self) -> Self {
+                $t::exp(self)
+            }
+        }
+    };
+}
+impl_complex_scalar!(Complex32, f32, "c64");
+impl_complex_scalar!(Complex64, f64, "c128");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conj_negates_imaginary_part_for_complex() {
+        let z = Complex64::new(1.5, -2.5);
+        assert_eq!(Scalar::conj(z), Complex64::new(1.5, 2.5));
+        let w = Complex32::new(0.0, 1.0);
+        assert_eq!(Scalar::conj(w), Complex32::new(0.0, -1.0));
+    }
+
+    #[test]
+    fn conj_is_identity_for_real() {
+        assert_eq!(Scalar::conj(3.25f64), 3.25);
+        assert_eq!(Scalar::conj(-1.5f32), -1.5);
+    }
+
+    #[test]
+    fn abs_and_abs_sq_agree() {
+        let z = Complex64::new(3.0, 4.0);
+        assert_eq!(Scalar::abs(z), 5.0);
+        assert_eq!(z.abs_sq(), 25.0);
+        assert_eq!(Scalar::abs(-2.0f64), 2.0);
+        assert_eq!((-2.0f64).abs_sq(), 4.0);
+    }
+
+    #[test]
+    fn from_real_and_parts_roundtrip() {
+        let z = Complex64::from_real(2.5);
+        assert_eq!(z, Complex64::new(2.5, 0.0));
+        assert_eq!(z.real(), 2.5);
+        assert_eq!(z.imag(), 0.0);
+        assert_eq!(4.0f32.real(), 4.0);
+        assert_eq!(4.0f32.imag(), 0.0);
+    }
+
+    #[test]
+    fn flags_and_names() {
+        assert!(!f32::IS_COMPLEX);
+        assert!(!f64::IS_COMPLEX);
+        assert!(Complex32::IS_COMPLEX);
+        assert!(Complex64::IS_COMPLEX);
+        assert_eq!(f32::NAME, "f32");
+        assert_eq!(f64::NAME, "f64");
+        assert_eq!(Complex32::NAME, "c64");
+        assert_eq!(Complex64::NAME, "c128");
+    }
+
+    #[test]
+    fn sqrt_of_negative_real_is_nan_but_complex_works() {
+        assert!(Scalar::sqrt(-1.0f64).is_nan());
+        let i = Scalar::sqrt(Complex64::new(-1.0, 0.0));
+        assert!((i - Complex64::new(0.0, 1.0)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn exp_matches_std() {
+        assert!((Scalar::exp(1.0f64) - std::f64::consts::E).abs() < 1e-15);
+        let z = Scalar::exp(Complex64::new(0.0, std::f64::consts::PI));
+        assert!((z + Complex64::new(1.0, 0.0)).norm() < 1e-15);
+    }
+
+    #[test]
+    fn zero_one_identities() {
+        fn check<T: Scalar>() {
+            assert_eq!(T::zero() + T::one(), T::one());
+            assert_eq!(T::one() * T::one(), T::one());
+        }
+        check::<f32>();
+        check::<f64>();
+        check::<Complex32>();
+        check::<Complex64>();
+    }
+}

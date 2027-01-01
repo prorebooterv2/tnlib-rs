@@ -1,0 +1,16 @@
+target/
+Cargo.lock.orig
+# (Cytnx/ and tenax/ are git submodules — see .gitmodules)
+# Python
+__pycache__/
+*.pyc
+.venv/
+dist/
+*.egg-info/
+/.venv/
+/docs/book/book/
+# visualizer snapshot exports (user-generated)
+tn-viz-exports/
+# Rattle port: Bazel output and the location of the local Rattle clone
+/rattle/bazel-*
+/rattle/user.bazelrc

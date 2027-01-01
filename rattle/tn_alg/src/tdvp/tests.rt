@@ -1,0 +1,69 @@
+//! The Rust crate's test, with its tolerances, and one of our own.
+
+use super::*;
+use crate::testing::{complex, heisenberg, heisenberg_ground};
+use num_complex::Complex64;
+use tn_linalg::eigh;
+
+/// The operator with complex numbers.
+fn complex_mpo(mpo: &Mpo<f64>) -> Mpo<Complex64> {
+    Mpo::from_sites((0..mpo.n_sites()).map(|k| complex(mpo.site(k))).collect()).unwrap()
+}
+
+/// The bonds can hold any state, so the only error is that of the product formula, O(dt²).
+#[test]
+fn tdvp_quench_matches_exact_evolution() {
+    let l = 6;
+    let (dt, n_steps) = (0.01, 20); // t = 0.2
+    let mpo = complex_mpo(&heisenberg(l));
+    let mut psi0 = Mps::<Complex64>::random(l, 2, 8, 42).unwrap();
+    psi0.normalize().unwrap();
+
+    // ψ(t) = V·exp(−i·w·t)·Vᴴ·ψ(0)
+    let h = mpo.to_dense().unwrap();
+    let f = eigh(&h).unwrap();
+    let v0 = psi0.to_dense().unwrap();
+    let n = v0.shape()[0];
+    let t = dt * n_steps as f64;
+    let mut coeff = vec![Complex64::new(0.0, 0.0); n];
+    for (j, cj) in coeff.iter_mut().enumerate() {
+        let mut acc = Complex64::new(0.0, 0.0);
+        for i in 0..n {
+            acc += f.vectors.get(&[i, j]).unwrap().conj() * v0.get(&[i]).unwrap();
+        }
+        let w = f.values.get(&[j]).unwrap();
+        *cj = acc * Complex64::new(0.0, -w * t).exp();
+    }
+    let mut exact = vec![Complex64::new(0.0, 0.0); n];
+    for (i, e) in exact.iter_mut().enumerate() {
+        for (j, c) in coeff.iter().enumerate() {
+            *e += f.vectors.get(&[i, j]).unwrap() * *c;
+        }
+    }
+
+    let e_start = mpo.expectation(&psi0).unwrap().re;
+    let tau = Complex64::new(0.0, -dt);
+    let psi = Tdvp::evolve(&mpo, &psi0, tau, n_steps, &TdvpConfig::default()).unwrap();
+    let e_end = mpo.expectation(&psi).unwrap().re;
+
+    let dv = psi.to_dense().unwrap();
+    let mut ip = Complex64::new(0.0, 0.0);
+    for (i, e) in exact.iter().enumerate() {
+        ip += e.conj() * dv.get(&[i]).unwrap();
+    }
+    let fid = ip.norm();
+    let drift = (e_end - e_start).abs();
+    println!("TDVP L={l} t={t}: fidelity deficit = {:.2e}, energy drift = {drift:.2e}", 1.0 - fid);
+    assert!(fid > 1.0 - 1e-8, "fidelity {fid} too low");
+    assert!(drift < 1e-9, "TDVP must conserve energy for time-independent H");
+}
+
+#[test]
+fn imaginary_time_reaches_the_ground_state() {
+    let l = 6;
+    let mpo = heisenberg(l);
+    let psi0 = Mps::<f64>::random(l, 2, 8, 4).unwrap();
+    let psi = Tdvp::evolve(&mpo, &psi0, -0.5, 60, &TdvpConfig::default()).unwrap();
+    let e = mpo.expectation(&psi).unwrap();
+    assert!((e - heisenberg_ground(l)).abs() < 1e-8, "{e}");
+}

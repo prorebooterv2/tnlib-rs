@@ -1,0 +1,587 @@
+//! Lists of real or complex numbers, and the products that the decompositions make of them.
+//!
+//! A complex list is two real ones, so that the same kernels serve both. A real one has no imaginary parts at all.
+//! Matrices are lists with a stride: column `j`, or row `j` where that is said, starts at `j` times it.
+
+use crate::scalar::{LinalgReal, LinalgScalar};
+use crate::threads::{threads, threads_for};
+use std::mem::take;
+use std::ops::{Add, Mul, Sub};
+use std::thread;
+use tn_core::scalar::RealScalar;
+
+/// One number. Its imaginary part is zero if its list is real.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Number<R> {
+    pub re: R,
+    pub im: R,
+}
+
+impl<R: LinalgReal> Number<R> {
+    pub fn real(re: R) -> Self {
+        Number { re, im: R::zero() }
+    }
+
+    pub fn conj(self) -> Self {
+        Number { re: self.re, im: -self.im }
+    }
+
+    pub fn scale(self, factor: R) -> Self {
+        Number { re: self.re * factor, im: self.im * factor }
+    }
+
+    /// `|z|²`
+    pub fn square(self) -> R {
+        self.re * self.re + self.im * self.im
+    }
+
+    pub fn inverse(self) -> Self {
+        self.conj().scale(R::one() / self.square())
+    }
+}
+
+impl<R: LinalgReal> Add for Number<R> {
+    type Output = Self;
+    fn add(self, other: Self) -> Self {
+        Number { re: self.re + other.re, im: self.im + other.im }
+    }
+}
+
+impl<R: LinalgReal> Sub for Number<R> {
+    type Output = Self;
+    fn sub(self, other: Self) -> Self {
+        Number { re: self.re - other.re, im: self.im - other.im }
+    }
+}
+
+impl<R: LinalgReal> Mul for Number<R> {
+    type Output = Self;
+    fn mul(self, other: Self) -> Self {
+        Number { re: self.re * other.re - self.im * other.im, im: self.re * other.im + self.im * other.re }
+    }
+}
+
+/// `im` is empty if the numbers are real, and otherwise as long as `re`. This holds for the views too.
+#[derive(Debug, Clone)]
+pub struct Numbers<R> {
+    pub re: Vec<R>,
+    pub im: Vec<R>,
+}
+
+#[derive(Clone, Copy)]
+pub struct View<'a, R> {
+    pub re: &'a [R],
+    pub im: &'a [R],
+}
+
+pub struct ViewMut<'a, R> {
+    pub re: &'a mut [R],
+    pub im: &'a mut [R],
+}
+
+impl<R: LinalgReal> Numbers<R> {
+    pub fn zeros(length: usize, is_complex: bool) -> Self {
+        Numbers { re: vec![R::zero(); length], im: vec![R::zero(); if is_complex { length } else { 0 }] }
+    }
+
+    pub fn from_scalars<T: LinalgScalar<Part = R>>(list: &[T]) -> Self {
+        let mut numbers = Self::zeros(list.len(), T::IS_COMPLEX);
+        if T::IS_COMPLEX {
+            for ((x, re), im) in list.iter().zip(numbers.re.iter_mut()).zip(numbers.im.iter_mut()) {
+                let (a, b) = x.into_parts();
+                *re = a;
+                *im = b;
+            }
+        } else {
+            for (x, re) in list.iter().zip(numbers.re.iter_mut()) {
+                *re = x.into_parts().0;
+            }
+        }
+        numbers
+    }
+
+    pub fn into_scalars<T: LinalgScalar<Part = R>>(self) -> Vec<T> {
+        let mut list = Vec::with_capacity(self.re.len());
+        if T::IS_COMPLEX {
+            for (&re, &im) in self.re.iter().zip(self.im.iter()) {
+                list.push(T::from_parts(re, im));
+            }
+        } else {
+            for &re in &self.re {
+                list.push(T::from_parts(re, R::zero()));
+            }
+        }
+        list
+    }
+
+    pub fn is_complex(&self) -> bool {
+        !self.im.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.re.len()
+    }
+
+    pub fn view(&self) -> View<'_, R> {
+        View { re: &self.re, im: &self.im }
+    }
+
+    pub fn view_mut(&mut self) -> ViewMut<'_, R> {
+        ViewMut { re: &mut self.re, im: &mut self.im }
+    }
+
+    pub fn range(&self, from: usize, to: usize) -> View<'_, R> {
+        self.view().range(from, to)
+    }
+
+    pub fn range_mut(&mut self, from: usize, to: usize) -> ViewMut<'_, R> {
+        ViewMut { re: &mut self.re[from..to], im: if self.im.is_empty() { &mut [] } else { &mut self.im[from..to] } }
+    }
+
+    /// From `from` to the end.
+    pub fn tail(&self, from: usize) -> View<'_, R> {
+        self.range(from, self.len())
+    }
+
+    pub fn tail_mut(&mut self, from: usize) -> ViewMut<'_, R> {
+        let to = self.len();
+        self.range_mut(from, to)
+    }
+
+    pub fn split_at_mut(&mut self, at: usize) -> (ViewMut<'_, R>, ViewMut<'_, R>) {
+        let middle = if self.im.is_empty() { 0 } else { at };
+        let (re, re_rest) = self.re.split_at_mut(at);
+        let (im, im_rest) = self.im.split_at_mut(middle);
+        (ViewMut { re, im }, ViewMut { re: re_rest, im: im_rest })
+    }
+
+    pub fn conjugate(&mut self) {
+        for x in &mut self.im {
+            *x = -*x;
+        }
+    }
+
+    /// The transpose of a matrix of `rows` by `columns`, which is row by row, with no gaps.
+    pub fn transposed(&self, rows: usize, columns: usize) -> Self {
+        let mut to = Self::zeros(rows * columns, self.is_complex());
+        transpose(rows, columns, self.view(), columns, &mut to.view_mut(), rows);
+        to
+    }
+}
+
+impl<'a, R: LinalgReal> View<'a, R> {
+    pub fn len(&self) -> usize {
+        self.re.len()
+    }
+
+    pub fn is_complex(&self) -> bool {
+        !self.im.is_empty()
+    }
+
+    pub fn range(self, from: usize, to: usize) -> View<'a, R> {
+        View { re: &self.re[from..to], im: if self.im.is_empty() { self.im } else { &self.im[from..to] } }
+    }
+
+    pub fn tail(self, from: usize) -> View<'a, R> {
+        self.range(from, self.len())
+    }
+
+    pub fn get(&self, i: usize) -> Number<R> {
+        Number { re: self.re[i], im: if self.im.is_empty() { R::zero() } else { self.im[i] } }
+    }
+}
+
+impl<'a, R: LinalgReal> ViewMut<'a, R> {
+    pub fn len(&self) -> usize {
+        self.re.len()
+    }
+
+    pub fn is_complex(&self) -> bool {
+        !self.im.is_empty()
+    }
+
+    pub fn view(&self) -> View<'_, R> {
+        View { re: self.re, im: self.im }
+    }
+
+    pub fn range_mut(&mut self, from: usize, to: usize) -> ViewMut<'_, R> {
+        let is_real = self.im.is_empty();
+        ViewMut { re: &mut self.re[from..to], im: if is_real { &mut [] } else { &mut self.im[from..to] } }
+    }
+
+    pub fn tail_mut(&mut self, from: usize) -> ViewMut<'_, R> {
+        let to = self.len();
+        self.range_mut(from, to)
+    }
+
+    pub fn get(&self, i: usize) -> Number<R> {
+        self.view().get(i)
+    }
+
+    pub fn split_at_mut(&mut self, at: usize) -> (ViewMut<'_, R>, ViewMut<'_, R>) {
+        let middle = if self.im.is_empty() { 0 } else { at };
+        let (re, re_rest) = self.re.split_at_mut(at);
+        let (im, im_rest) = self.im.split_at_mut(middle);
+        (ViewMut { re, im }, ViewMut { re: re_rest, im: im_rest })
+    }
+
+    /// Leaves out the imaginary part if the list is real.
+    pub fn set(&mut self, i: usize, x: Number<R>) {
+        self.re[i] = x.re;
+        if !self.im.is_empty() {
+            self.im[i] = x.im;
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.re.fill(R::zero());
+        self.im.fill(R::zero());
+    }
+
+    pub fn copy_from(&mut self, from: View<R>) {
+        self.re.copy_from_slice(from.re);
+        self.im.copy_from_slice(from.im);
+    }
+
+    pub fn negate(&mut self) {
+        for x in &mut *self.re {
+            *x = -*x;
+        }
+        for x in &mut *self.im {
+            *x = -*x;
+        }
+    }
+
+    pub fn conjugate(&mut self) {
+        for x in &mut *self.im {
+            *x = -*x;
+        }
+    }
+
+    pub fn scale(&mut self, factor: Number<R>) {
+        if self.im.is_empty() {
+            for x in &mut *self.re {
+                *x *= factor.re;
+            }
+        } else {
+            for (re, im) in self.re.iter_mut().zip(self.im.iter_mut()) {
+                let product = Number { re: *re, im: *im } * factor;
+                *re = product.re;
+                *im = product.im;
+            }
+        }
+    }
+}
+
+/// `out[j]` becomes `a_jᴴ x`, for column `j` of `a`.
+pub fn columns_dot<R: LinalgReal>(a: View<R>, stride: usize, x: View<R>, out: &mut ViewMut<R>) {
+    if out.is_complex() {
+        R::columns_dot_complex([a.re, a.im], stride, [x.re, x.im], [&mut *out.re, &mut *out.im]);
+    } else {
+        out.clear();
+        R::columns_dot(a.re, stride, x.re, out.re);
+    }
+}
+
+/// Adds to `y` each column of `a` times its number in `c`.
+pub fn columns_axpy<R: LinalgReal>(a: View<R>, stride: usize, c: View<R>, y: &mut ViewMut<R>) {
+    if y.is_complex() {
+        R::columns_axpy_complex([a.re, a.im], stride, [c.re, c.im], [&mut *y.re, &mut *y.im]);
+    } else {
+        R::columns_axpy(a.re, stride, c.re, y.re);
+    }
+}
+
+/// `xᴴ y`
+pub fn dot<R: LinalgReal>(x: View<R>, y: View<R>) -> Number<R> {
+    let (mut re, mut im) = ([R::zero()], [R::zero()]);
+    let im_length = if x.is_complex() { 1 } else { 0 };
+    columns_dot(x, x.len(), y, &mut ViewMut { re: &mut re, im: &mut im[..im_length] });
+    Number { re: re[0], im: im[0] }
+}
+
+/// Adds `c x` to `y`.
+pub fn axpy<R: LinalgReal>(x: View<R>, c: Number<R>, y: &mut ViewMut<R>) {
+    let (re, im) = ([c.re], [c.im]);
+    let im_length = if x.is_complex() { 1 } else { 0 };
+    columns_axpy(x, x.len(), View { re: &re, im: &im[..im_length] }, y);
+}
+
+/// The sum of the squares of the numbers' sizes.
+pub fn squares<R: LinalgReal>(x: View<R>) -> R {
+    let mut sum = [R::zero()];
+    R::columns_dot(x.re, x.re.len(), x.re, &mut sum);
+    if x.is_complex() {
+        R::columns_dot(x.im, x.im.len(), x.im, &mut sum);
+    }
+    sum[0]
+}
+
+/// Copies a matrix of `rows` by `columns`, row by row, to its transpose. It doesn't conjugate.
+pub fn transpose<R: LinalgReal>(
+    rows: usize,
+    columns: usize,
+    from: View<R>,
+    from_stride: usize,
+    to: &mut ViewMut<R>,
+    to_stride: usize,
+) {
+    R::transpose(rows, columns, from.re, from_stride, to.re, to_stride);
+    if from.is_complex() {
+        R::transpose(rows, columns, from.im, from_stride, to.im, to_stride);
+    }
+}
+
+/// The second factor of a product, with `minus_im` for the complex case.
+pub struct Factor<R> {
+    pub numbers: Numbers<R>,
+    minus_im: Vec<R>,
+}
+
+impl<R: LinalgReal> Factor<R> {
+    pub fn new(numbers: Numbers<R>) -> Self {
+        let minus_im = numbers.im.iter().map(|&x| -x).collect();
+        Factor { numbers, minus_im }
+    }
+
+    pub fn zeros(length: usize, is_complex: bool) -> Self {
+        Self::new(Numbers::zeros(length, is_complex))
+    }
+
+    /// To be called after a change to the first `length` numbers.
+    pub fn update(&mut self, length: usize) {
+        if self.numbers.is_complex() {
+            for (to, &from) in self.minus_im[..length].iter_mut().zip(self.numbers.im[..length].iter()) {
+                *to = -from;
+            }
+        }
+    }
+}
+
+/// Adds to `c` the product of `a` (`m` by `k`) and `b` (`k` by `n`), all row by row. `b` starts at its number `b_start`.
+pub fn gemm_add<R: LinalgReal>(
+    m: usize,
+    k: usize,
+    n: usize,
+    a: View<R>,
+    a_stride: usize,
+    b: &Factor<R>,
+    b_start: usize,
+    b_stride: usize,
+    c: &mut ViewMut<R>,
+    c_stride: usize,
+    space: &mut Workspace<R>,
+) {
+    let b_re = &b.numbers.re[b_start..];
+    if !a.is_complex() {
+        space.gemm_add(m, k, n, a.re, a_stride, b_re, b_stride, c.re, c_stride);
+        return;
+    }
+    let b_im = &b.numbers.im[b_start..];
+    if k >= LARGE_DEPTH && m >= LARGE_SIDE && n >= LARGE_SIDE {
+        let b = View { re: b_re, im: b_im };
+        gemm_add_by_three(m, k, n, a, a_stride, b, b_stride, c, c_stride, space);
+        return;
+    }
+    let b_minus_im = &b.minus_im[b_start..];
+    space.gemm_add(m, k, n, a.re, a_stride, b_re, b_stride, c.re, c_stride);
+    space.gemm_add(m, k, n, a.im, a_stride, b_minus_im, b_stride, c.re, c_stride);
+    space.gemm_add(m, k, n, a.re, a_stride, b_im, b_stride, c.im, c_stride);
+    space.gemm_add(m, k, n, a.im, a_stride, b_re, b_stride, c.im, c_stride);
+}
+
+/// Buffers that one product can leave to the next, and the number of threads.
+pub struct Workspace<R: LinalgReal> {
+    pub threads: usize,
+    /// One for each thread that a product has used so far.
+    packed: Vec<R::Packed>,
+    /// The sums and the products of `gemm_add_by_three`.
+    a_sum: Vec<R>,
+    b_sum: Vec<R>,
+    product: Vec<R>,
+}
+
+impl<R: LinalgReal> Workspace<R> {
+    pub fn new() -> Self {
+        Workspace {
+            threads: threads(),
+            packed: Vec::new(),
+            a_sum: Vec::new(),
+            b_sum: Vec::new(),
+            product: Vec::new(),
+        }
+    }
+
+    /// Adds to `c` the product of the real matrices `a` (`m` by `k`) and `b` (`k` by `n`), all row by row.
+    ///
+    /// Each thread gets some of the rows of `a` and `c`. Every entry is the same sum in the same order for any number of
+    /// threads.
+    pub fn gemm_add(
+        &mut self,
+        m: usize,
+        k: usize,
+        n: usize,
+        a: &[R],
+        a_stride: usize,
+        b: &[R],
+        b_stride: usize,
+        c: &mut [R],
+        c_stride: usize,
+    ) {
+        let work = m.saturating_mul(k).saturating_mul(n);
+        let count = threads_for(self.threads, work, LEAST_PRODUCT).min(m.div_ceil(ROWS_AT_A_TIME)).max(1);
+        while self.packed.len() < count {
+            self.packed.push(R::new_packed());
+        }
+        if count == 1 {
+            R::gemm_add(m, k, n, a, a_stride, b, b_stride, c, c_stride, &mut self.packed[0]);
+            return;
+        }
+        let rows = m.div_ceil(count).next_multiple_of(ROWS_AT_A_TIME);
+        let (own_packed, others) = self.packed.split_at_mut(1);
+        let (own_c, mut rest) = c.split_at_mut(rows * c_stride);
+        thread::scope(|scope| {
+            let mut from = rows;
+            for packed in others {
+                if from >= m {
+                    break;
+                }
+                let part = rows.min(m - from);
+                // The last row may be shorter than the stride.
+                let length = if from + part < m { part * c_stride } else { rest.len() };
+                let (c, after) = take(&mut rest).split_at_mut(length);
+                rest = after;
+                let a = &a[from * a_stride..];
+                scope.spawn(move || R::gemm_add(part, k, n, a, a_stride, b, b_stride, c, c_stride, packed));
+                from += part;
+            }
+            R::gemm_add(rows, k, n, a, a_stride, b, b_stride, own_c, c_stride, &mut own_packed[0]);
+        });
+    }
+}
+
+/// Multiplications that are worth a thread of their own, which takes some 20 microseconds to start.
+const LEAST_PRODUCT: usize = 1 << 20;
+/// Each thread's rows are a multiple of this, as whole tiles.
+const ROWS_AT_A_TIME: usize = 4;
+
+/// From these sizes on, three real products and some sums are faster than four products.
+const LARGE_DEPTH: usize = 48;
+const LARGE_SIDE: usize = 48;
+
+/// A complex product by three real ones: with `p = re(A) re(B)`, `q = im(A) im(B)` and `r = (re(A) + im(A)) (re(B) +
+/// im(B))`, it is `p - q + i (r - p - q)`.
+///
+/// Its error is small beside the product of the two norms, as that of the usual way is, but the smaller one of an entry's
+/// two parts may have fewer digits (Higham, "Stability of a Method for Multiplying Complex Matrices with Three Real Matrix
+/// Multiplications").
+fn gemm_add_by_three<R: LinalgReal>(
+    m: usize,
+    k: usize,
+    n: usize,
+    a: View<R>,
+    a_stride: usize,
+    b: View<R>,
+    b_stride: usize,
+    c: &mut ViewMut<R>,
+    c_stride: usize,
+    space: &mut Workspace<R>,
+) {
+    let (mut a_sum, mut b_sum) = (take(&mut space.a_sum), take(&mut space.b_sum));
+    add_parts(m, k, a, a_stride, &mut a_sum);
+    add_parts(k, n, b, b_stride, &mut b_sum);
+    space.gemm_add(m, k, n, &a_sum, k, &b_sum, n, c.im, c_stride);
+    let mut product = take(&mut space.product);
+    if product.len() < m * n {
+        product = vec![R::zero(); m * n];
+    }
+    for (x, y, sign) in [(a.re, b.re, R::one()), (a.im, b.im, -R::one())] {
+        product[..m * n].fill(R::zero());
+        space.gemm_add(m, k, n, x, a_stride, y, b_stride, &mut product, n);
+        for i in 0..m {
+            let row = &product[i * n..(i + 1) * n];
+            R::columns_axpy(row, n, &[sign], &mut c.re[i * c_stride..i * c_stride + n]);
+            R::columns_axpy(row, n, &[-R::one()], &mut c.im[i * c_stride..i * c_stride + n]);
+        }
+    }
+    // Leave the buffers to the next product.
+    space.a_sum = a_sum;
+    space.b_sum = b_sum;
+    space.product = product;
+}
+
+/// The sums of the real and the imaginary parts, with no gaps between the rows.
+fn add_parts<R: LinalgReal>(rows: usize, columns: usize, a: View<R>, stride: usize, sum: &mut Vec<R>) {
+    if sum.len() < rows * columns {
+        *sum = vec![R::zero(); rows * columns];
+    }
+    for i in 0..rows {
+        let to = &mut sum[i * columns..(i + 1) * columns];
+        to.copy_from_slice(&a.re[i * stride..i * stride + columns]);
+        R::columns_axpy(&a.im[i * stride..i * stride + columns], columns, &[R::one()], to);
+    }
+}
+
+/// A power of two, as two factors, since one may be out of range.
+pub struct Scale {
+    halves: [f64; 2],
+}
+
+impl Scale {
+    /// What takes the largest part of a number in the list to a size in [1, 2), or nothing if a number isn't finite.
+    /// Zeros stay zeros.
+    pub fn to_one<R: LinalgReal>(x: View<R>) -> Option<Scale> {
+        let mut largest = R::zero();
+        for list in [x.re, x.im] {
+            for &v in list {
+                if !v.is_finite() {
+                    return None;
+                }
+                if v.abs() > largest {
+                    largest = v.abs();
+                }
+            }
+        }
+        let largest = largest.to_f64();
+        if largest == 0.0 {
+            return Some(Scale { halves: [1.0, 1.0] });
+        }
+        // A subnormal number has no exponent of its own.
+        let (x, shift) = if largest < f64::MIN_POSITIVE { (largest * power(64), 64) } else { (largest, 0) };
+        let exponent = (x.to_bits() >> 52) as i64 - 1023 - shift;
+        let half = -exponent / 2;
+        Some(Scale { halves: [power(half), power(-exponent - half)] })
+    }
+
+    pub fn apply<R: LinalgReal>(&self, x: &mut ViewMut<R>) {
+        if self.halves != [1.0, 1.0] {
+            let [first, second] = [R::from_f64(self.halves[0]), R::from_f64(self.halves[1])];
+            for v in &mut *x.re {
+                *v = *v * first * second;
+            }
+            for v in &mut *x.im {
+                *v = *v * first * second;
+            }
+        }
+    }
+
+    /// No scaling, for numbers that can't be scaled.
+    pub fn none() -> Scale {
+        Scale { halves: [1.0, 1.0] }
+    }
+
+    pub fn inverse(&self) -> Scale {
+        Scale { halves: [1.0 / self.halves[0], 1.0 / self.halves[1]] }
+    }
+
+    /// The numbers before the scaling, in `R`.
+    pub fn undo<R: LinalgReal>(&self, x: &[f64]) -> Vec<R> {
+        x.iter().map(|&v| R::from_f64(v / self.halves[0] / self.halves[1])).collect()
+    }
+}
+
+/// 2 to the `exponent`, for a normal result.
+fn power(exponent: i64) -> f64 {
+    assert!(-1022 <= exponent && exponent <= 1023);
+    f64::from_bits(((exponent + 1023) as u64) << 52)
+}

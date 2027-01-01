@@ -1,0 +1,183 @@
+//! Plans a matrix product operator for a sum of terms on one or two sites: which operator leads from which state to which, at
+//! each site. This crate is proved. `specs/Promise.antt` defines what the contract of `plan` says, and ../PROOFS.md explains it.
+
+#![targets("x86_64-linux")]
+#![total]
+
+ghost { from Prim.Native.Nat use suc };
+ghost { from native.List use get_or };
+ghost { from std.List use map };
+
+/// The first and last site of a term. They are the same for a term on one site.
+#[derive(Clone, Copy)]
+pub struct Span {
+    pub first: usize,
+    pub last: usize,
+}
+
+/// What a step does to its site. The number is that of the term, in the order of the list that `plan` was given.
+#[derive(Clone, Copy)]
+pub enum Op {
+    Identity,
+    /// The term's coefficient times its operator on its first site, which for a term on one site is its only one.
+    First(usize),
+    /// The operator on the last site of a term on two sites, without the coefficient.
+    Second(usize),
+}
+
+/// At `site`, `op` leads from the state `left` of the bond on the left to the state `right` of the bond on the right.
+#[derive(Clone, Copy)]
+pub struct Step {
+    pub site: usize,
+    pub left: usize,
+    pub right: usize,
+    pub op: Op,
+}
+
+/// Bonds have the states 0 to `channels + 1`. The operator is the sum over all paths from state 0 at the left end to state
+/// `channels + 1` at the right end, with one step at each site.
+#[derive(Drop)]
+pub struct Plan {
+    pub channels: usize,
+    pub steps: Vec<Step>,
+}
+
+/// A term on two sites, with its number.
+#[derive(Clone, Copy)]
+struct Term {
+    index: usize,
+    span: Span,
+}
+
+/// The same, with the channel that carries it from its first site to its last. Those on one site have none, and say 0.
+#[derive(Clone, Copy)]
+struct Route {
+    index: usize,
+    span: Span,
+    channel: usize,
+}
+
+/// Gives `None` just if a term doesn't fit on `sites` sites, or has its last site before its first.
+pub fn plan(sites: usize, spans: &[Span]) -> Option<Plan>
+    ensures fits { result ≢ None ↔ specs.Fits sites spans.now }
+    ensures paths {
+        (it : types.Plan) → result ≡ Some it
+        → specs.Perm (specs.paths it.steps (it.channels + 1) sites 0 0) (specs.words sites 0 spans.now)
+    }
+    ensures channels { (it : types.Plan) → result ≡ Some it → it.channels ≡ specs.most_crossing sites spans.now }
+    ensures inside {
+        (it : types.Plan) → result ≡ Some it → specs.Inside sites (it.channels + 2) spans.now it.steps
+    }
+{
+    if !fit(sites, spans) {
+        return None;
+    }
+    let pairs = sorted_pairs(spans);
+    let (routes, channels) = assign(&pairs);
+    let steps = lay_out(sites, spans, &routes, channels + 1);
+    Some(Plan { channels, steps })
+}
+
+fn fit(sites: usize, spans: &[Span]) -> bool
+    ensures { (result ≡ true) ↔ specs.Fits sites spans.now }
+{
+    for &span in spans {
+        if span.first > span.last || span.last >= sites {
+            return false;
+        }
+    }
+    true
+}
+
+/// The terms on two sites, by their first site. Those with the same one keep their order.
+fn sorted_pairs(spans: &[Span]) -> Vec<Term>
+    ensures moves { specs.Permᴰ (specs.pairs 0 spans.now) result }
+    ensures rises { specs.Rising result }
+{
+    let mut pairs = Vec::new();
+    let mut index = 0;
+    for &span in spans {
+        if span.first < span.last {
+            pairs.push(Term { index, span });
+        }
+        index += 1;
+    }
+    pairs.sort_by_key(|term: &Term| -> usize ensures { result ≡ term.now.span.first } { term.span.first });
+    pairs
+}
+
+/// Gives each term the lowest channel that is free, and also the number of channels.
+fn assign(pairs: &[Term]) -> (Vec<Route>, usize)
+    requires { specs.Rising pairs.now × specs.Each specs.IsPair pairs.now }
+    ensures terms { map specs.term_of result.0 ≡ pairs.now }
+    ensures bound { 2 * result.1 < 2 ^ 64 }
+    ensures assigned { (free : List ℕ) × (length free ≡ result.1) × specs.Assigned result.0 free }
+{
+    let mut routes = Vec::new();
+    // The site from which each channel is free again.
+    let mut free: Vec<usize> = Vec::new();
+    for &term in pairs {
+        let channel = free_channel(&free, term.span.first);
+        if channel < free.len() {
+            free[channel] = term.span.last;
+        } else {
+            free.push(term.span.last);
+        }
+        routes.push(Route { index: term.index, span: term.span, channel });
+    }
+    // A slice's length is known to be small, which `bound` needs.
+    let ends: &[usize] = &free;
+    (routes, ends.len())
+}
+
+/// The first channel that is free at `site`, or the number of channels if all are in use.
+fn free_channel(free: &[usize], site: usize) -> usize
+    ensures bound { result ≤ length free.now }
+    ensures is_free { result < length free.now → get_or free.now result 0 ≤ site }
+    ensures busy { result ≡ length free.now → (i : ℕ) → i < length free.now → site < get_or free.now i 0 }
+{
+    let mut channel = 0;
+    while channel < free.len() {
+        if free[channel] <= site {
+            return channel;
+        }
+        channel += 1;
+    }
+    channel
+}
+
+/// The steps for all terms. State 0 says that no term has started, `last` that one is over, and the others are the channels.
+fn lay_out(sites: usize, spans: &[Span], routes: &[Route], last: usize) -> Vec<Step>
+    requires pairs { specs.Each specs.IsPair (map specs.term_of routes.now) }
+    requires below { specs.Each (λ route. suc route.channel < last) routes.now }
+    ensures { result ≡ specs.idle last sites 0 ++ specs.all_steps_of last (specs.singles 0 spans.now ++ routes.now) }
+{
+    let mut steps = Vec::new();
+    for site in 0..sites {
+        steps.push(Step { site, left: 0, right: 0, op: Op::Identity });
+        steps.push(Step { site, left: last, right: last, op: Op::Identity });
+    }
+    let mut index = 0;
+    for &span in spans {
+        if span.first >= span.last {
+            steps.push(Step { site: span.first, left: 0, right: last, op: Op::First(index) });
+        }
+        index += 1;
+    }
+    for &route in routes {
+        add_route(&mut steps, route, last);
+    }
+    steps
+}
+
+fn add_route(steps: &mut Vec<Step>, route: Route, last: usize)
+    requires { (route.span.first < route.span.last) × (suc route.channel < last) }
+    ensures { steps.new ≡ steps.old ++ specs.steps_of last route }
+{
+    let own = route.channel + 1;
+    steps.push(Step { site: route.span.first, left: 0, right: own, op: Op::First(route.index) });
+    for site in route.span.first + 1..route.span.last {
+        steps.push(Step { site, left: own, right: own, op: Op::Identity });
+    }
+    steps.push(Step { site: route.span.last, left: own, right: last, op: Op::Second(route.index) });
+}

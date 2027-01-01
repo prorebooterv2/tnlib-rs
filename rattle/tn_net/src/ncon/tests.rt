@@ -1,0 +1,43 @@
+//! The Rust crate's tests, with their tolerances.
+
+use super::*;
+use tn_core::{einsum, matmul};
+
+#[test]
+fn ncon_matmul() {
+    let a = Tensor::<f64>::rand_normal(&[3, 4], 1);
+    let b = Tensor::<f64>::rand_normal(&[4, 5], 2);
+    let c = ncon(&[&a, &b], &[&[-1, 1], &[1, -2]]).unwrap();
+    assert!((&c - &matmul(&a, &b).unwrap()).norm() < 1e-12);
+}
+
+#[test]
+fn ncon_chain_and_output_order() {
+    let a = Tensor::<f64>::rand_normal(&[2, 3], 3);
+    let b = Tensor::<f64>::rand_normal(&[3, 4], 4);
+    let c = Tensor::<f64>::rand_normal(&[4, 2], 5);
+    let r = ncon(&[&a, &b, &c], &[&[-2, 1], &[1, 2], &[2, -1]]).unwrap();
+    let e = einsum("ij,jk,kl->li", &[&a, &b, &c]).unwrap();
+    assert!((&r - &e).norm() < 1e-12);
+}
+
+#[test]
+fn ncon_full_contraction_scalar() {
+    let a = Tensor::from_vec(vec![1.0f64, 2.0], &[2]).unwrap();
+    let b = Tensor::from_vec(vec![10.0f64, 20.0], &[2]).unwrap();
+    let r = ncon(&[&a, &b], &[&[1], &[1]]).unwrap();
+    assert_eq!(r.ndim(), 0);
+    assert_eq!(r.get(&[]), Some(50.0));
+}
+
+#[test]
+fn ncon_validation_errors() {
+    let a = Tensor::<f64>::zeros(&[2, 2]);
+    let b = Tensor::<f64>::zeros(&[2, 2]);
+    assert!(ncon(&[&a, &b], &[&[1, -1], &[2, -2]]).is_err());
+    assert!(ncon(&[&a], &[&[1, 1]]).is_err());
+    assert!(ncon(&[&a, &b], &[&[1, -1], &[1, -3]]).is_err());
+    assert!(ncon(&[&a, &b], &[&[1, 0], &[1, -1]]).is_err());
+    let c = Tensor::<f64>::zeros(&[3, 2]);
+    assert!(ncon(&[&a, &c], &[&[1, -1], &[1, -2]]).is_err());
+}

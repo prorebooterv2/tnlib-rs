@@ -1,0 +1,286 @@
+//! The eigenvalues and eigenvectors of a symmetric or Hermitian matrix, on one thread.
+//!
+//! `reduce` takes the matrix to a real tridiagonal one T, as LAPACK's `dsytrd` does. Then a bidiagonal B with `T - s =
+//! Bᵀ B` exists for any `s` below T's eigenvalues, and Cholesky's method finds it with an error of a few units of
+//! rounding of T. B's right singular vectors are T's eigenvectors, so `svd::divide` serves here too, without its
+//! left vectors. For a small T, `iterate` is faster.
+
+mod iterate;
+
+use crate::numbers::{Factor, Number, Numbers, Scale, View, ViewMut, Workspace};
+use crate::numbers::{axpy, columns_axpy, columns_dot, dot, gemm_add, transpose};
+use crate::reflect::{apply_reflectors, reflect};
+use crate::scalar::{LinalgReal, LinalgScalar};
+use crate::svd::divide::{Parts, decompose as decompose_bidiagonal};
+use crate::svd::iterate::Rows;
+use crate::svd::{SvdError, negated_row, spread};
+use crate::threads::{LARGE, LEAST_PASS, PARTS, Team, lock, threads_for};
+use iterate::iterate;
+use std::sync::Mutex;
+use tn_core::Scalar;
+
+/// Up to this size, `iterate` takes the whole tridiagonal matrix.
+const SMALL: usize = 32;
+/// Columns that are reduced before the rest of the matrix is updated.
+const BLOCK: usize = 32;
+/// Columns that are updated at a time, from the diagonal down.
+const UPDATED: usize = 96;
+
+/// `A = V · diag(values) · Vᴴ`, with V row by row and the values ascending.
+#[derive(Debug)]
+pub struct Factors<T: LinalgScalar> {
+    pub values: Vec<T::Part>,
+    pub vectors: Vec<T>,
+}
+
+/// Decomposes `a`, which has `n` rows of `n` numbers. It reads only the lower triangle, and the real parts of the diagonal.
+pub fn decompose<T: LinalgScalar>(n: usize, a: &[T]) -> Result<Factors<T>, SvdError> {
+    assert!(n.checked_mul(n) == Some(a.len()));
+    if n == 0 {
+        return Ok(Factors { values: Vec::new(), vectors: Vec::new() });
+    }
+    let mut b = Numbers::<T::Part>::from_scalars(a).transposed(n, n);
+    for j in 0..n {
+        b.range_mut(j * n, j * n + j).clear();
+        if b.is_complex() {
+            b.im[j * n + j] = <T::Part as Scalar>::zero();
+        }
+    }
+    let Some(scale) = Scale::to_one(b.view()) else {
+        return Err(SvdError::NotFinite);
+    };
+    scale.apply(&mut b.view_mut());
+
+    let mut space = Workspace::new();
+    let Reduced { mut diagonal, mut below, taus } = reduce(n, &mut b, &mut space);
+    let (values, order, small) = if n <= SMALL {
+        let mut small = vec![<T::Part as Scalar>::zero(); n * n];
+        for i in 0..n {
+            small[i * n + i] = <T::Part as Scalar>::one();
+        }
+        iterate(
+            &mut diagonal,
+            &mut below,
+            &mut Rows { numbers: &mut small, stride: n, first: 0, from: 0, to: n },
+        )?;
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by(|&i, &j| diagonal[i].total_cmp(&diagonal[j]));
+        (diagonal, order, small)
+    } else {
+        let (shift, mut d, mut e) = factor(&diagonal, &below);
+        let Parts { right, order, .. } = decompose_bidiagonal::<T::Part>(&mut d, &mut e, false, &mut space)?;
+        (d.iter().map(|x| x * x + shift).collect(), order, right)
+    };
+    let mut vectors = spread(&order, &small, n, n, b.is_complex());
+    apply_reflectors(b.view(), n, 1, &taus, &mut vectors, false, &mut space);
+    let values: Vec<f64> = order.iter().map(|&i| values[i]).collect();
+    Ok(Factors { values: scale.undo(&values), vectors: vectors.transposed(n, n).into_scalars() })
+}
+
+struct Reduced<R> {
+    diagonal: Vec<f64>,
+    /// The numbers below the diagonal, one fewer.
+    below: Vec<f64>,
+    taus: Vec<Number<R>>,
+}
+
+/// Reduces `a`, whose columns are contiguous. Only the lower triangle is read. Its column `k` gets reflector `k`, from row
+/// `k + 1` on.
+fn reduce<R: LinalgReal>(n: usize, a: &mut Numbers<R>, space: &mut Workspace<R>) -> Reduced<R> {
+    let is_complex = a.is_complex();
+    let mut reduced =
+        Reduced { diagonal: vec![0.0; n], below: vec![0.0; n - 1], taus: vec![Number::real(R::zero()); n - 1] };
+    // The block's updates are A - P Qᴴ. For its column i, columns 2i and 2i + 1 are v and w in P, and w and v in Q.
+    let block = if n <= 128 { BLOCK / 4 } else { BLOCK };
+    let width = 2 * block.min(n);
+    let mut p = Factor::zeros(width * n, is_complex);
+    let mut q = Numbers::zeros(width * n, is_complex);
+    let mut q_rows = Numbers::zeros(width * UPDATED, is_complex);
+    let mut start = 0;
+    while start < n {
+        let end = (start + block).min(n);
+        let (mut own, rest) = a.split_at_mut(end * n);
+        let rest = rest.view();
+        let mut reduce_with = |parts: &[Mutex<Part<R>>], run: &dyn Fn()| {
+            reduce_block(n, start, end, &mut own, rest, parts, run, &mut p.numbers, &mut q, &mut reduced);
+        };
+        if n - end < LARGE {
+            reduce_with(&[], &|| ());
+        } else {
+            // The parts depend only on the sizes, so that the rounding does too.
+            let parts: Vec<Mutex<Part<R>>> = equal_areas(end, n)
+                .windows(2)
+                .map(|ends| Mutex::new(Part::new(n, ends[0], ends[1], is_complex)))
+                .collect();
+            let work = |part: &mut Part<R>| part.multiply(n, rest.tail((part.from - end) * n + part.from));
+            let threads = threads_for(space.threads, (n - end) * (n - end) / 2, LEAST_PASS);
+            Team::lead(threads, &parts, &work, |team| reduce_with(&parts, &|| team.run()));
+        }
+        let k = 2 * (end - start);
+        p.update(k * n);
+        let mut from = end;
+        while from < n {
+            let count = UPDATED.min(n - from);
+            let mut factor = q_rows.range_mut(0, k * count);
+            transpose(k, count, q.tail(from), n, &mut factor, k);
+            factor.negate();
+            factor.conjugate();
+            let mut rest = a.tail_mut(from * n + from);
+            gemm_add(count, k, n - from, factor.view(), k, &p, from, n, &mut rest, n, space);
+            from += count;
+        }
+        start = end;
+    }
+    reduced
+}
+
+/// Cuts the columns `from..n` of a lower triangle into `PARTS` of about the same area, at whole tiles. Gives the ends.
+fn equal_areas(from: usize, n: usize) -> Vec<usize> {
+    let size = (n - from) as f64;
+    let mut ends = vec![from];
+    for i in 1..PARTS {
+        let share = 1.0 - (1.0 - i as f64 / PARTS as f64).sqrt();
+        ends.push(from + (size * share) as usize / 4 * 4);
+    }
+    ends.push(n);
+    ends
+}
+
+/// Some of the columns right of a block, for the product of the symmetric matrix with a vector. Each part has its own copy
+/// of the numbers from row `from` on, so that no thread writes to what another one reads.
+struct Part<R> {
+    from: usize,
+    to: usize,
+    x: Numbers<R>,
+    y: Numbers<R>,
+}
+
+impl<R: LinalgReal> Part<R> {
+    fn new(n: usize, from: usize, to: usize, is_complex: bool) -> Self {
+        Part { from, to, x: Numbers::zeros(n - from, is_complex), y: Numbers::zeros(n - from, is_complex) }
+    }
+
+    /// `a` starts at this part's first number on the diagonal.
+    fn multiply(&mut self, n: usize, a: View<R>) {
+        self.y.view_mut().clear();
+        lower_multiply(a, n, self.to - self.from, self.x.view(), &mut self.y.view_mut());
+    }
+}
+
+/// See the kernels.
+fn lower_multiply<R: LinalgReal>(a: View<R>, stride: usize, count: usize, x: View<R>, y: &mut ViewMut<R>) {
+    if x.is_complex() {
+        R::lower_multiply_complex([a.re, a.im], stride, count, [x.re, x.im], [&mut *y.re, &mut *y.im]);
+    } else {
+        R::lower_multiply(a.re, stride, count, x.re, y.re);
+    }
+}
+
+/// Reduces the columns `start..end`. `own` has the columns up to `end`, and `rest` the others.
+///
+/// If there are `parts`, they have the columns of `rest` between them, and `run` does the work of all of them.
+fn reduce_block<R: LinalgReal>(
+    n: usize,
+    start: usize,
+    end: usize,
+    own: &mut ViewMut<R>,
+    rest: View<R>,
+    parts: &[Mutex<Part<R>>],
+    run: &dyn Fn(),
+    p: &mut Numbers<R>,
+    q: &mut Numbers<R>,
+    reduced: &mut Reduced<R>,
+) {
+    let is_complex = own.is_complex();
+    let mut factors = Numbers::zeros(2 * BLOCK, is_complex);
+    let mut w = Numbers::zeros(n, is_complex);
+    for k in start..end {
+        let done = 2 * (k - start);
+        let next = k + 1;
+        let mut factors = factors.range_mut(0, done);
+
+        // Bring the column up to date, and reflect what is below the diagonal.
+        negated_row(q.view(), n, k, &mut factors);
+        let (mut before, after) = own.split_at_mut(next * n);
+        let mut column = before.tail_mut(k * n + k);
+        columns_axpy(p.tail(k), n, factors.view(), &mut column);
+        reduced.diagonal[k] = column.get(0).re.to_f64();
+        if next == n {
+            break;
+        }
+        let mut v = column.tail_mut(1);
+        let (value, tau) = reflect(&mut v);
+        reduced.below[k] = value.to_f64();
+        reduced.taus[k] = tau;
+
+        // w = tau A v - c v, where c makes the update v wᴴ + w vᴴ.
+        let v = v.view();
+        let mut w = w.tail_mut(next);
+        w.clear();
+        if tau != Number::real(R::zero()) {
+            let in_block = end - next;
+            if in_block > 0 {
+                lower_multiply(after.view().tail(next), n, in_block, v, &mut w);
+            }
+            if parts.is_empty() && end < n {
+                let mut w = w.tail_mut(in_block);
+                lower_multiply(rest.tail(end), n, n - end, v.tail(in_block), &mut w);
+            }
+            for part in parts {
+                let mut part = lock(part);
+                let first = part.from - next;
+                part.x.view_mut().copy_from(v.tail(first));
+            }
+            run();
+            for part in parts {
+                let part = lock(part);
+                axpy(part.y.view(), Number::real(R::one()), &mut w.tail_mut(part.from - next));
+            }
+            columns_dot(q.tail(next), n, v, &mut factors);
+            factors.negate();
+            columns_axpy(p.tail(next), n, factors.view(), &mut w);
+            w.scale(tau);
+            let c = (tau.conj() * dot(v, w.view())).re * R::from_f64(0.5);
+            axpy(v, Number::real(-c), &mut w);
+        }
+        p.range_mut(done * n + next, (done + 1) * n).copy_from(v);
+        p.range_mut((done + 1) * n + next, (done + 2) * n).copy_from(w.view());
+        q.range_mut(done * n + next, (done + 1) * n).copy_from(w.view());
+        q.range_mut((done + 1) * n + next, (done + 2) * n).copy_from(v);
+    }
+}
+
+/// A number `s`, and the diagonal of the upper bidiagonal B with `T - s = Bᵀ B` and the numbers above it, for the
+/// tridiagonal T.
+fn factor(diagonal: &[f64], below: &[f64]) -> (f64, Vec<f64>, Vec<f64>) {
+    let n = diagonal.len();
+    // Gershgorin's bounds.
+    let (mut low, mut size) = (f64::INFINITY, 0.0f64);
+    for i in 0..n {
+        let before = if i > 0 { below[i - 1].abs() } else { 0.0 };
+        let after = if i + 1 < n { below[i].abs() } else { 0.0 };
+        low = low.min(diagonal[i] - before - after);
+        size = size.max(diagonal[i].abs() + before + after);
+    }
+    if size == 0.0 {
+        return (0.0, vec![0.0; n], vec![0.0; n - 1]);
+    }
+    // Keep some distance, so that no pivot is negative.
+    let margin = 4.0 * f64::EPSILON * size;
+    let shift = low - margin;
+    let (mut d, mut e) = (Vec::with_capacity(n), Vec::with_capacity(n - 1));
+    let mut pivot = diagonal[0] - shift;
+    for i in 0..n {
+        let root = pivot.max(margin / 4.0).sqrt();
+        d.push(root);
+        if i + 1 < n {
+            let next = below[i] / root;
+            e.push(next);
+            pivot = diagonal[i + 1] - shift - next * next;
+        }
+    }
+    (shift, d, e)
+}
+
+#[cfg(test)]
+mod tests;
