@@ -19,4 +19,4 @@ tn-core = { workspace = true }
 tn-alg = { workspace = true }
 tn-linalg = { workspace = true }
 eframe = "0.36"
-egui_plot = "0.37"
+egui_plot = "0.39"
